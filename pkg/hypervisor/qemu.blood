@@ -176,6 +176,12 @@ priv fn launch(plan: LaunchPlan, paths: RunPaths, box: str) -> RunningVm needs {
 /// when QEMU cannot use it. `channel_port` is the already-bound listener port the
 /// QEMU channel chardev dials. `media` may be empty for an empty VM.
 pub fn start(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_port: u16, media: BootMedia) -> RunningVm needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { vessel.core.VesselError } {
+    let vm = start_with(home, spec, accel, channel_port, media, RunOptions {})?
+    vm
+}
+
+/// Like `start`, with opt-in features (host port forwarding, shared folder, GPU, audio).
+pub fn start_with(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_port: u16, media: BootMedia, opts: RunOptions) -> RunningVm needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { vessel.core.VesselError } {
     let existing = status(home, spec.name)
     if existing is .Running { pid, .. } {
         fail .AlreadyExists { what: "running box '${spec.name}' (pid $pid); stop it first with: vessel stop ${spec.name}" }
@@ -206,6 +212,10 @@ pub fn start(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_port: u
             qmp_port
             pid_path: paths.pid.clone()
             console_log: paths.console.clone()
+            hostfwd: opts.hostfwd.clone()
+            share: opts.share.clone()
+            gpu: opts.gpu
+            audio: opts.audio
         }
         let outcome = try launch(plan, paths, spec.name)
         match outcome {
@@ -331,4 +341,138 @@ pub fn stop(home: str, box: str, timeout_ms: u64) -> StopOutcome needs { std.sys
     }
     let _ = clean_run_dir(paths)
     .Stopped
+}
+
+/// A one-shot provisioning VM, kept as a child process so the caller can poll it
+/// while serving the cloud-init seed over HTTP.
+pub struct ProvisionVm {
+    pub pid: u32
+    child: std.sys.IoChild
+}
+
+/// Spawns a headless provisioning boot. The caller polls `poll` and calls `stop`
+/// if it gives up before the guest powers off.
+pub fn spawn_provision(plan: ProvisionPlan) -> ProvisionVm needs { std.sys.Process } fails { vessel.core.VesselError } {
+    let cmd = std.sys.command(plan.qemu)
+    let argv = provision_argv(plan)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail .Hypervisor { message: "cannot spawn ${plan.qemu}: $e" },
+    }
+    let pid = std.sys.IoChild.pid(child)
+    ProvisionVm { pid, child }
+}
+
+/// Returns the exit status once the provisioning VM has exited, else `.None`.
+pub fn ProvisionVm.poll(mut vm: ProvisionVm) -> Option<std.sys.Exit> {
+    let res: Option<Option<std.sys.Exit>> = try vm.child.try_wait()
+    match res {
+        .Some(exit) => exit,
+        .None => .None,
+    }
+}
+
+pub fn ProvisionVm.stop(move vm: ProvisionVm) needs { std.sys.Process } {
+    let ProvisionVm { child, .. } = move vm
+    child.abort()
+}
+
+/// Consumes a provisioning VM that has already exited (reaps its pipes).
+pub fn ProvisionVm.reap(move vm: ProvisionVm) needs { std.sys.Process } {
+    let ProvisionVm { child, .. } = move vm
+    let outcome: Option<std.sys.Output> = try child.close()
+    let _ = outcome
+}
+
+/// Snapshot names use the same alphabet as box names: `[a-z0-9][a-z0-9_-]*` (up to 64 chars).
+pub fn valid_snapshot_name(name: str) -> bool {
+    if name.len == 0u64 || name.len > 64u64 { return false }
+    let first = name.byte(0u64)
+    if !((first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)) { return false }
+    let i = 0u64
+    while i < name.len {
+        let c = name.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn monitor_error(out: str) -> bool {
+    out.contains("Error") || out.contains("error") || out.contains("failed")
+}
+
+priv fn run_monitor(home: str, box: str, line: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    let paths = run_paths(home, box)
+    let port = read_port(paths.qmp_port)
+    if port == 0u16 {
+        fail .NotFound { what: "running box '$box' (start it with: vessel run $box <software> --keep)" }
+    }
+    let qmp = connect_qmp(port, 3000) catch {
+        e => fail .Hypervisor { message: "cannot connect to QMP for '$box': ${QmpError.message(e)}" },
+    }
+    defer qmp.close()
+    qmp.handshake() catch {
+        e => fail .Hypervisor { message: "QMP handshake failed: ${QmpError.message(e)}" },
+    }
+    qmp.human_monitor(line) catch {
+        e => fail .Hypervisor { message: "QMP '$line' failed: ${QmpError.message(e)}" },
+    }
+}
+
+/// Saves a named internal snapshot of the running box's disks (`savevm`).
+pub fn snapshot(home: str, box: str, name: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    if !valid_snapshot_name(name) {
+        fail .Usage { message: "snapshot name '$name' must match [a-z0-9][a-z0-9_-]*" }
+    }
+    let out = run_monitor(home, box, "savevm ${name}")?
+    if monitor_error(out) { fail .Hypervisor { message: "savevm '$name' failed: ${out.trim()}" } }
+    out
+}
+
+/// Restores a named internal snapshot of the running box (`loadvm`).
+pub fn restore(home: str, box: str, name: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    if !valid_snapshot_name(name) {
+        fail .Usage { message: "snapshot name '$name' must match [a-z0-9][a-z0-9_-]*" }
+    }
+    let out = run_monitor(home, box, "loadvm ${name}")?
+    if monitor_error(out) { fail .Hypervisor { message: "loadvm '$name' failed: ${out.trim()}" } }
+    out
+}
+
+/// Lists the snapshots of a box: asks the live VM (`info snapshots`) when it is running,
+/// else reads the qcow2 disk with `qemu-img snapshot -l`.
+pub fn list_snapshots(home: str, box: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let paths = run_paths(home, box)
+    let port = read_port(paths.qmp_port)
+    if port != 0u16 {
+        let qmp = connect_qmp(port, 2000) catch {
+            e => fail .Hypervisor { message: "cannot connect to QMP for '$box': ${QmpError.message(e)}" },
+        }
+        defer qmp.close()
+        qmp.handshake() catch {
+            e => fail .Hypervisor { message: "QMP handshake failed: ${QmpError.message(e)}" },
+        }
+        let out = qmp.human_monitor("info snapshots") catch {
+            e => fail .Hypervisor { message: "QMP 'info snapshots' failed: ${QmpError.message(e)}" },
+        }
+        return out
+    }
+    let disk = vessel.core.disk_path(home, box)
+    let exists = std.sys.Fs.exists(disk) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { fail .NotFound { what: "disk for box '$box' at $disk" } }
+    snapshot_list_text(disk)?
 }
