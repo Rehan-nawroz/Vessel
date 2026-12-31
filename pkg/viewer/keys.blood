@@ -1,0 +1,123 @@
+namespace vessel.viewer
+
+/// Modifier bits returned by `ui.mods_to_bits` (matching `ui.tokens.MOD_*`).
+pub const MOD_SHIFT: u32 = 1u32
+pub const MOD_ALT: u32 = 2u32
+pub const MOD_CTRL: u32 = 4u32
+pub const MOD_SUPER: u32 = 8u32
+
+/// X11 keysyms for the modifier keys.
+pub const SYM_SHIFT_L: u32 = 0xffe1u32
+pub const SYM_CTRL_L: u32 = 0xffe3u32
+pub const SYM_ALT_L: u32 = 0xffe9u32
+pub const SYM_SUPER_L: u32 = 0xffebu32
+
+/// X11 keysym for a named key or chord character; `0` for keys without one.
+pub fn key_sym(key: ui.KeyIn) -> u32 {
+    match key {
+        .Tab => 0xff09u32,
+        .Enter => 0xff0du32,
+        .Escape => 0xff1bu32,
+        .Backspace => 0xff08u32,
+        .Space => 0x0020u32,
+        .Insert => 0xff63u32,
+        .Delete => 0xffffu32,
+        .Home => 0xff50u32,
+        .End => 0xff57u32,
+        .PageUp => 0xff55u32,
+        .PageDown => 0xff56u32,
+        .Left => 0xff51u32,
+        .Right => 0xff53u32,
+        .Up => 0xff52u32,
+        .Down => 0xff54u32,
+        .F { n } => if n >= 1u8 && n <= 12u8 { 0xffbeu32 + (n.to_u32() - 1u32) } else { 0u32 },
+        .Char { ch } => ch,
+        .Hotkey { .. } => 0u32,
+    }
+}
+
+/// Maps a `ui.Button` to the X11 pointer button number.
+pub fn button_code(b: ui.Button) -> u8 {
+    match b {
+        .Left => 1u8,
+        .Middle => 2u8,
+        .Right => 3u8,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyStroke {
+    pub sym: u32 = 0
+    pub shift: bool = false
+}
+
+/// Maps one printable ASCII byte (with Shift already applied) to the base keysym and whether
+/// Shift must be held to produce it on a US layout. `sym == 0` when the byte is not typeable.
+pub fn text_stroke(c: u8) -> KeyStroke {
+    if c >= 97u8 && c <= 122u8 { return KeyStroke { sym: c.to_u32(), shift: false } }
+    if c >= 65u8 && c <= 90u8 { return KeyStroke { sym: (c + 32u8).to_u32(), shift: true } }
+    if c >= 48u8 && c <= 57u8 { return KeyStroke { sym: c.to_u32(), shift: false } }
+    match c {
+        32u8 => KeyStroke { sym: 32u32, shift: false },
+        33u8 => KeyStroke { sym: 49u32, shift: true },
+        34u8 => KeyStroke { sym: 39u32, shift: true },
+        35u8 => KeyStroke { sym: 51u32, shift: true },
+        36u8 => KeyStroke { sym: 52u32, shift: true },
+        37u8 => KeyStroke { sym: 53u32, shift: true },
+        38u8 => KeyStroke { sym: 55u32, shift: true },
+        39u8 => KeyStroke { sym: 39u32, shift: false },
+        40u8 => KeyStroke { sym: 57u32, shift: true },
+        41u8 => KeyStroke { sym: 48u32, shift: true },
+        42u8 => KeyStroke { sym: 56u32, shift: true },
+        43u8 => KeyStroke { sym: 61u32, shift: true },
+        44u8 => KeyStroke { sym: 44u32, shift: false },
+        45u8 => KeyStroke { sym: 45u32, shift: false },
+        46u8 => KeyStroke { sym: 46u32, shift: false },
+        47u8 => KeyStroke { sym: 47u32, shift: false },
+        58u8 => KeyStroke { sym: 59u32, shift: true },
+        59u8 => KeyStroke { sym: 59u32, shift: false },
+        60u8 => KeyStroke { sym: 44u32, shift: true },
+        61u8 => KeyStroke { sym: 61u32, shift: false },
+        62u8 => KeyStroke { sym: 46u32, shift: true },
+        63u8 => KeyStroke { sym: 47u32, shift: true },
+        64u8 => KeyStroke { sym: 50u32, shift: true },
+        91u8 => KeyStroke { sym: 91u32, shift: false },
+        92u8 => KeyStroke { sym: 92u32, shift: false },
+        93u8 => KeyStroke { sym: 93u32, shift: false },
+        94u8 => KeyStroke { sym: 54u32, shift: true },
+        95u8 => KeyStroke { sym: 45u32, shift: true },
+        96u8 => KeyStroke { sym: 96u32, shift: false },
+        123u8 => KeyStroke { sym: 91u32, shift: true },
+        124u8 => KeyStroke { sym: 92u32, shift: true },
+        125u8 => KeyStroke { sym: 93u32, shift: true },
+        126u8 => KeyStroke { sym: 96u32, shift: true },
+        _ => KeyStroke { sym: 0u32, shift: false },
+    }
+}
+
+/// Key events that type ASCII `text` on the guest keyboard (Shift pressed around shifted keys).
+pub fn text_events(text: str) -> Vec<vessel.wire.InputEvent> {
+    let out: Vec<vessel.wire.InputEvent> = Vec.new()
+    let i = 0u64
+    while i < text.len() {
+        let st = text_stroke(text.byte(i))
+        if st.sym != 0u32 {
+            if st.shift { out.push(vessel.wire.InputEvent.Key { keysym: SYM_SHIFT_L, down: true }) }
+            out.push(vessel.wire.InputEvent.Key { keysym: st.sym, down: true })
+            out.push(vessel.wire.InputEvent.Key { keysym: st.sym, down: false })
+            if st.shift { out.push(vessel.wire.InputEvent.Key { keysym: SYM_SHIFT_L, down: false }) }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Modifier keysyms to hold for a `ui.mods_to_bits` mask.
+pub fn mod_keysyms(bits: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if (bits & MOD_CTRL) != 0u32 { out.push(SYM_CTRL_L) }
+    if (bits & MOD_ALT) != 0u32 { out.push(SYM_ALT_L) }
+    if (bits & MOD_SUPER) != 0u32 { out.push(SYM_SUPER_L) }
+    if (bits & MOD_SHIFT) != 0u32 { out.push(SYM_SHIFT_L) }
+    out
+}
