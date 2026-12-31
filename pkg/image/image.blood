@@ -1,0 +1,502 @@
+namespace vessel.image
+
+// Base-image profiles: cache location, checksum verification, overlay creation and
+// the one-time provisioning boot. `linux-min` starts from the official Ubuntu 24.04
+// minimal cloud image, boots it once under QEMU with a NoCloud seed served over
+// HTTP from the host (cloud-init is pointed at it through the SMBIOS serial), lets
+// cloud-init install Xvfb/xterm/the agent and enable the agent service, then
+// flattens the provisioned overlay into `images/linux-min/base.qcow2`.
+
+pub const CLOUD_IMAGE_NAME: str = "ubuntu-24.04-minimal-cloudimg-amd64.img"
+pub const CLOUD_IMAGE_URL: str = "https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img"
+pub const CLOUD_SUMS_URL: str = "https://cloud-images.ubuntu.com/minimal/releases/noble/release/SHA256SUMS"
+pub const PROVISION_DISK_SIZE: str = "8G"
+pub const DEFAULT_PROVISION_TIMEOUT_SECS: u64 = 1800
+pub const SEED_HOST: str = "10.0.2.2"
+
+@derive(Copy, Eq, Show)
+pub enum EnsureOutcome {
+    Cached,
+    Provisioned,
+}
+
+pub struct SeedFiles {
+    pub user_data: str
+    pub meta_data: str
+}
+
+pub struct ImageSpec {
+    pub profile: vessel.core.Profile
+    pub label: str
+    pub image_url: str
+    pub sums_url: str
+    pub image_name: str
+    pub packages: Vec<str>
+    pub cpus: u32
+    pub memory_mb: u32
+}
+
+/// Packages baked into the `linux-min` base image: a headless X server per app
+/// (`xvfb`), the smallest test app (`xterm`), the libraries the agent links
+/// (`libx11-6`, `libxtst6`) and software-rendered GL for apps that need it.
+pub fn linux_min_packages() -> Vec<str> {
+    let pkgs = Vec.new<str>()
+    pkgs.push("xvfb")
+    pkgs.push("xterm")
+    pkgs.push("xauth")
+    pkgs.push("libx11-6")
+    pkgs.push("libxtst6")
+    pkgs.push("libgl1-mesa-dri")
+    pkgs.push("libglx-mesa0")
+    pkgs.push("curl")
+    pkgs
+}
+
+pub fn spec_for(profile: vessel.core.Profile) -> Option<ImageSpec> {
+    match profile {
+        .LinuxMin => .Some(ImageSpec {
+            profile: .LinuxMin
+            label: "Ubuntu 24.04 minimal cloud image"
+            image_url: CLOUD_IMAGE_URL
+            sums_url: CLOUD_SUMS_URL
+            image_name: CLOUD_IMAGE_NAME
+            packages: linux_min_packages()
+            cpus: 2
+            memory_mb: 2048
+        }),
+        .WindowsMin => .None,
+    }
+}
+
+pub fn base_ready(home: str, profile: vessel.core.Profile) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(vessel.core.base_image_path(home, profile)) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn meta_path(home: str, profile: vessel.core.Profile) -> str {
+    vessel.core.join_path(vessel.core.image_dir(home, profile), "meta.json")
+}
+
+pub fn build_dir(home: str, profile: vessel.core.Profile) -> str {
+    vessel.core.join_path(vessel.core.image_dir(home, profile), "build")
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Streams a file through SHA-256 and returns its lowercase hex digest.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { vessel.core.VesselError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail .Io { path: path.clone(), message: "$e" },
+    }
+    let h = std.crypto.Sha256.new()
+    loop {
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_some(fd, mut into) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail .Io { path: path.clone(), message: "$e" }
+            },
+        }
+        if n == 0 { break }
+        std.crypto.Sha256.update(mut h, into.view_of())
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.enc.hex_32(std.crypto.Sha256.finish(mut h))
+}
+
+/// Finds the checksum for `file_name` in a `SHA256SUMS`-style listing
+/// (`<hex> *<name>` or `<hex>  <name>` per line).
+pub fn parse_sums(text: str, file_name: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() < 66 { continue }
+        let hex = trimmed[0..64]
+        let rest = trimmed[64..].trim()
+        let name = if rest.starts_with("*") { rest[1..].clone() } else { rest.clone() }
+        if name == file_name {
+            return .Some(hex.clone())
+        }
+    }
+    .None
+}
+
+pub fn base64_text(bytes: [u8]) -> str {
+    let cap = std.enc.base64_encoded_len(bytes.len(), .Standard)
+    let out = std.bytes.Bytes.zeroed(cap)
+    let dst = std.bytes.Bytes.slice_mut(mut out, 0, cap)
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut dst)
+    std.text.from_utf8_slice(std.bytes.Bytes.view_range(out, 0, n)) ?? ""
+}
+
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == 47 || c == 92 {
+            return path[0..i].clone()
+        }
+    }
+    "."
+}
+
+/// Locates the guest agent binary to bake into the base image: `$VESSEL_AGENT_BIN`,
+/// else a `vessel-agent(.exe)` next to the running `vessel` executable, else
+/// `dist/vessel-agent(.exe)` in the working directory.
+pub fn agent_binary_path() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if std.sys.Env.var("VESSEL_AGENT_BIN") is .Some(v) {
+        return v.clone()
+    }
+    let suffix = if std.os.target() is .Windows { ".exe" } else { "" }
+    let exe: Option<str> = try std.sys.Process.self_path()
+    if exe is .Some(p) {
+        let candidate = vessel.core.join_path(parent_dir(p), "vessel-agent$suffix")
+        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if exists { return candidate }
+    }
+    "dist/vessel-agent$suffix"
+}
+
+pub fn meta_data_text() -> str {
+    "instance-id: vessel-provision\nlocal-hostname: vessel\n"
+}
+
+/// cloud-init user-data for the one-time provisioning boot: installs the guest
+/// packages, writes the agent binary (base64) and its systemd unit, enables the
+/// unit and powers the VM off so the host can flatten the disk.
+pub fn user_data_text(agent_b64: str, packages: Vec<str>) -> str {
+    let out = "#cloud-config\n"
+    out.push("hostname: vessel\n")
+    out.push("package_update: true\n")
+    out.push("package_upgrade: false\n")
+    out.push("packages:\n")
+    for p in packages {
+        out.push("  - ${p}\n")
+    }
+    out.push("write_files:\n")
+    out.push("  - path: /usr/local/bin/vessel-agent\n")
+    out.push("    permissions: '0755'\n")
+    out.push("    encoding: b64\n")
+    out.push("    content: ${agent_b64}\n")
+    out.push("  - path: /etc/systemd/system/vessel-agent.service\n")
+    out.push("    permissions: '0644'\n")
+    out.push("    content: |\n")
+    out.push("      [Unit]\n")
+    out.push("      Description=Vessel guest agent\n")
+    out.push("      After=systemd-udev-settle.service\n")
+    out.push("      [Service]\n")
+    out.push("      Environment=VESSEL_AGENT_PORT=/dev/virtio-ports/vessel.ctl\n")
+    out.push("      ExecStart=/usr/local/bin/vessel-agent\n")
+    out.push("      Restart=on-failure\n")
+    out.push("      RestartSec=1\n")
+    out.push("      [Install]\n")
+    out.push("      WantedBy=multi-user.target\n")
+    out.push("runcmd:\n")
+    out.push("  - [ systemctl, daemon-reload ]\n")
+    out.push("  - [ systemctl, enable, vessel-agent.service ]\n")
+    out.push("  - [ sh, -c, \"echo provisioned > /var/lib/vessel-provisioned\" ]\n")
+    out.push("  - [ systemctl, poweroff ]\n")
+    out
+}
+
+/// Reads the agent binary and builds the cloud-init user-data for a profile.
+pub fn build_user_data(home: str, profile: vessel.core.Profile) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let _ = home
+    let spec = spec_for(profile) ?? return ""
+    let agent = agent_binary_path()
+    let bytes = std.sys.Fs.read(agent) catch {
+        e => fail .Io { path: agent.clone(), message: "cannot read the guest agent binary: $e" },
+    }
+    user_data_text(base64_text(bytes.view_of()), spec.packages)
+}
+
+priv fn download(url: str, dest: str) -> () needs { std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let curl = std.sys.Env.var("VESSEL_CURL") ?? "curl"
+    let cmd = std.sys.command(curl)
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--retry")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, dest)
+    std.sys.arg(mut cmd, url)
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match out {
+        .Some(o) => {
+            let ok = match o.status {
+                .Code { code } => code == 0,
+                _ => false,
+            }
+            if !ok {
+                fail .Io { path: dest.clone(), message: "download failed (${curl} ${url}): ${o.stderr.trim()}" }
+            }
+        }
+        .None => fail .Io { path: dest.clone(), message: "curl not found ('$curl'); install curl or set VESSEL_CURL" },
+    }
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    let ok: bool = try {
+        std.sys.Net.send(fd, std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn respond(fd: std.os.Fd, status: u16, body: str) needs { std.sys.Net } {
+    let reason = if status == 200 { "OK" } else { "Not Found" }
+    let head = "HTTP/1.0 ${status} ${reason}\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let _ = send_text(fd, head)
+    let _ = send_text(fd, body)
+}
+
+priv fn handle_seed_request(fd: std.os.Fd, user_data: str, meta_data: str, mut served: u32) needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    let n: Option<u64> = try std.sys.Net.recv(fd, mut into)
+    if n is .None { return () }
+    if n is .Some(0) { return () }
+    let text: Option<str> = try std.text.from_utf8_slice(into.view_of())
+    if text is .None {
+        respond(fd, 404, "not found")
+        return ()
+    }
+    let req = text ?? ""
+    let first = ""
+    for line in req.lines() {
+        first = line.clone()
+        break
+    }
+    let path = request_path(first)
+    if path == "/user-data" {
+        respond(fd, 200, user_data)
+        served += 1
+    } else if path == "/meta-data" {
+        respond(fd, 200, meta_data)
+        served += 1
+    } else if path == "/vendor-data" {
+        respond(fd, 200, "")
+        served += 1
+    } else {
+        respond(fd, 404, "not found")
+    }
+}
+
+/// Extracts the path from a request line like `GET /user-data HTTP/1.1`.
+pub fn request_path(line: str) -> str {
+    let parts = line.split(" ")
+    let i: u64 = 0
+    for part in parts {
+        if i == 1 { return part.clone() }
+        i += 1
+    }
+    ""
+}
+
+priv fn serve_seed(listener: std.os.Fd, user_data: str, meta_data: str, mut served: u32) needs { std.sys.Net } {
+    loop {
+        let pending: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        match move pending {
+            .Some(fd) => {
+                handle_seed_request(fd, user_data, meta_data, mut served)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .None => break,
+        }
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+priv fn open_seed_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let fd: Option<std.os.Fd> = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    match move fd {
+        .None => .None,
+        .Some(raw) => {
+            let nb: Option<()> = try std.sys.Net.set_nonblocking(raw, true)
+            if nb is .None {
+                std.sys.Net.close_quiet(move raw)
+                return .None
+            }
+            .Some(raw)
+        }
+    }
+}
+
+priv fn provision_once(spec: ImageSpec, qemu: str, accel: vessel.hypervisor.Accel, build: str, cloud: str, seed: SeedFiles, timeout_secs: u64) -> Result<(), vessel.core.VesselError> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let provision = vessel.core.join_path(build, "provision.qcow2")
+    let console = vessel.core.join_path(build, "console.log")
+    let had = std.sys.Fs.exists(provision) catch { std.sys.IoError { .. } => false }
+    if had {
+        std.sys.Fs.remove(provision) catch { e => return .Err(.Io { path: provision.clone(), message: "$e" }) }
+    }
+    vessel.hypervisor.create_overlay(cloud, provision) catch { e => return .Err(e) }
+    vessel.hypervisor.resize(provision, PROVISION_DISK_SIZE) catch { e => return .Err(e) }
+    let listener = open_seed_listener()
+    let lfd = match move listener {
+        .None => return .Err(.Hypervisor { message: "cannot bind the cloud-init seed listener on 127.0.0.1" }),
+        .Some(fd) => fd,
+    }
+    let port = std.sys.Net.local_port(lfd) catch {
+        e => {
+            std.sys.Net.close_quiet(move lfd)
+            return .Err(.Hypervisor { message: "cannot read the seed listener port: $e" })
+        },
+    }
+    let smbios = "ds=nocloud-net;seedfrom=http://${SEED_HOST}:${port}/"
+    let plan = vessel.hypervisor.ProvisionPlan {
+        name: "provision"
+        qemu: qemu.clone()
+        accel
+        cpus: spec.cpus
+        memory_mb: spec.memory_mb
+        disk: provision.clone()
+        smbios
+        console_log: console.clone()
+    }
+    let vm = vessel.hypervisor.spawn_provision(plan) catch {
+        e => {
+            std.sys.Net.close_quiet(move lfd)
+            return .Err(e)
+        },
+    }
+    let started = std.time.wall_ns()
+    let served: u32 = 0
+    let done = false
+    let code: i32 = -1
+    loop {
+        serve_seed(lfd, seed.user_data, seed.meta_data, mut served)
+        let exited = vessel.hypervisor.ProvisionVm.poll(mut vm)
+        if exited is .Some(exit) {
+            code = exit_code(exit)
+            done = true
+            break
+        }
+        let elapsed_secs = ((std.time.wall_ns() - started) / 1_000_000_000).to_u64()
+        if elapsed_secs >= timeout_secs {
+            break
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    std.sys.Net.close_quiet(move lfd)
+    if !done {
+        vessel.hypervisor.ProvisionVm.stop(move vm)
+        return .Err(.Hypervisor { message: "provisioning timed out after ${timeout_secs}s (served $served seed requests); serial console: $console" })
+    }
+    vessel.hypervisor.ProvisionVm.reap(move vm)
+    if code != 0 {
+        return .Err(.Hypervisor { message: "provisioning boot exited with code $code (served $served seed requests); serial console: $console" })
+    }
+    if served == 0 {
+        return .Err(.Hypervisor { message: "provisioning guest never fetched the cloud-init seed; serial console: $console" })
+    }
+    .Ok(())
+}
+
+/// Makes sure `images/<profile>/base.qcow2` exists, provisioning it on first use.
+pub fn ensure_base(home: str, profile: vessel.core.Profile, accel: vessel.hypervisor.Accel) -> EnsureOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    if base_ready(home, profile) {
+        return .Cached
+    }
+    let spec = spec_for(profile) ?? fail .Unsupported { message: "no base image recipe for profile ${vessel.core.Profile.id(profile)}" }
+    let info = vessel.hypervisor.probe()
+    if !info.qemu_found {
+        fail .Hypervisor { message: "QEMU not found ('${info.qemu}'); install qemu-system-x86_64 or set VESSEL_QEMU" }
+    }
+    let dir = vessel.core.image_dir(home, profile)
+    let build = build_dir(home, profile)
+    std.sys.Fs.make_dir_all(build) catch { e => fail .Io { path: build.clone(), message: "$e" } }
+    let sums_path = vessel.core.join_path(build, "SHA256SUMS")
+    download(spec.sums_url, sums_path)?
+    let sums_text = std.sys.Fs.read_text(sums_path) catch {
+        std.sys.IoError { .. } => fail .Io { path: sums_path.clone(), message: "cannot read the checksum list" },
+        std.Malformed { .. } => fail .Io { path: sums_path.clone(), message: "checksum list is not valid UTF-8" },
+    }
+    let expected = parse_sums(sums_text, spec.image_name) ?? fail .Hypervisor { message: "checksum list has no entry for ${spec.image_name}" }
+    let cloud = vessel.core.join_path(build, spec.image_name)
+    let have_cloud = std.sys.Fs.exists(cloud) catch { std.sys.IoError { .. } => false }
+    let mut_ok = false
+    if have_cloud {
+        let got = sha256_file(cloud)?
+        if got == expected { mut_ok = true }
+    }
+    if !mut_ok {
+        download(spec.image_url, cloud)?
+        let got = sha256_file(cloud)?
+        if got != expected {
+            fail .Hypervisor { message: "checksum mismatch for ${spec.image_name}: expected $expected, got $got" }
+        }
+    }
+    let user_data = build_user_data(home, profile)?
+    let meta_data = meta_data_text()
+    let timeout_secs = if std.sys.Env.var("VESSEL_PROVISION_TIMEOUT_SECS") is .Some(t) {
+        let parsed: Option<u64> = try std.num.parse_u64(t.trim())
+        parsed ?? DEFAULT_PROVISION_TIMEOUT_SECS
+    } else {
+        DEFAULT_PROVISION_TIMEOUT_SECS
+    }
+    let preferred = vessel.hypervisor.resolve_accel(accel, info.host_os, info.kvm_available)
+    let seed = SeedFiles { user_data, meta_data }
+    let attempt = provision_once(spec, info.qemu, preferred, build, cloud, seed, timeout_secs)
+    match attempt {
+        .Ok(_) => (),
+        .Err(e) => {
+            if preferred == .Tcg {
+                fail e
+            }
+            let retry = provision_once(spec, info.qemu, .Tcg, build, cloud, seed, timeout_secs)
+            match retry {
+                .Ok(_) => (),
+                .Err(e2) => fail e2,
+            }
+        },
+    }
+    let provision = vessel.core.join_path(build, "provision.qcow2")
+    let base = vessel.core.base_image_path(home, profile)
+    let tmp = "${base}.tmp"
+    let had_tmp = std.sys.Fs.exists(tmp) catch { std.sys.IoError { .. } => false }
+    if had_tmp {
+        std.sys.Fs.remove(tmp) catch { e => fail .Io { path: tmp.clone(), message: "$e" } }
+    }
+    vessel.hypervisor.convert(provision, tmp)?
+    std.sys.Fs.rename(tmp, base) catch { e => fail .Io { path: base.clone(), message: "$e" } }
+    let meta = "{\n  \"profile\": \"${vessel.core.Profile.id(profile)}\",\n  \"source\": \"${spec.image_url}\",\n  \"sha256\": \"${expected}\",\n  \"packages\": [${package_list_json(spec.packages)}],\n  \"provisioned\": true\n}\n"
+    std.sys.write_text(meta_path(home, profile), meta) catch { e => fail .Io { path: meta_path(home, profile), message: "$e" } }
+    let _ = dir
+    let cleaned: Option<()> = try std.sys.Fs.remove_tree(build)
+    let _ = cleaned
+    .Provisioned
+}
+
+pub fn package_list_json(packages: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for p in packages {
+        if !first { out.push(", ") }
+        out.push("\"${p}\"")
+        first = false
+    }
+    out
+}
+
+/// Creates `boxes/<box>/disk.qcow2` as a qcow2 overlay on the profile's base image.
+/// Returns true when a new overlay was created, false when the box already had one.
+pub fn ensure_overlay(home: str, box_name: str, profile: vessel.core.Profile) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let disk = vessel.core.disk_path(home, box_name)
+    let have = std.sys.Fs.exists(disk) catch { std.sys.IoError { .. } => false }
+    if have { return false }
+    if !base_ready(home, profile) {
+        fail .NotFound { what: "base image for ${vessel.core.Profile.id(profile)} (run `vessel image` or `vessel run` to provision it)" }
+    }
+    let base = vessel.core.base_image_path(home, profile)
+    vessel.hypervisor.create_overlay(base, disk)?
+    true
+}
