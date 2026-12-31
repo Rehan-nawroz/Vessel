@@ -1,0 +1,109 @@
+namespace vessel.hypervisor
+
+// Thin wrapper around `qemu-img`, the disk-image companion tool shipped with QEMU.
+// Overlay creation, flattening and resizing live here so only pkg/hypervisor talks
+// to QEMU tooling.
+
+pub fn qemu_img_name() -> str needs { std.sys.Env } {
+    std.sys.Env.var("VESSEL_QEMU_IMG") ?? "qemu-img"
+}
+
+pub fn create_overlay_args(base: str, overlay: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("create")
+    args.push("-f")
+    args.push("qcow2")
+    args.push("-b")
+    args.push(base.clone())
+    args.push("-F")
+    args.push("qcow2")
+    args.push(overlay.clone())
+    args
+}
+
+pub fn convert_args(src: str, dst: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("convert")
+    args.push("-f")
+    args.push("qcow2")
+    args.push("-O")
+    args.push("qcow2")
+    args.push(src.clone())
+    args.push(dst.clone())
+    args
+}
+
+pub fn resize_args(path: str, size: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("resize")
+    args.push(path.clone())
+    args.push(size.clone())
+    args
+}
+
+pub fn snapshot_list_args(path: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("snapshot")
+    args.push("-l")
+    args.push(path.clone())
+    args
+}
+
+/// Lists the qcow2 internal snapshots of `path` as `qemu-img snapshot -l` prints them.
+pub fn snapshot_list_text(path: str) -> str needs { std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let prog = qemu_img_name()
+    let cmd = std.sys.command(prog)
+    for a in snapshot_list_args(path) {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match out {
+        .Some(o) => {
+            let code = exit_code(o.status)
+            if code != 0 {
+                fail .Hypervisor { message: "qemu-img snapshot -l failed (exit $code): ${o.stderr.trim()}" }
+            }
+            o.stdout.clone()
+        },
+        .None => fail .Hypervisor { message: "qemu-img not found ('$prog'); install qemu-utils or set VESSEL_QEMU_IMG" },
+    }
+}
+
+fn exit_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => -number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+/// Runs `qemu-img <args>` and fails with the tool's stderr when it exits non-zero.
+pub fn run_qemu_img(args: Vec<str>) -> () needs { std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let prog = qemu_img_name()
+    let cmd = std.sys.command(prog)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    match out {
+        .Some(o) => {
+            let code = exit_code(o.status)
+            if code != 0 {
+                fail .Hypervisor { message: "qemu-img failed (exit $code): ${o.stderr.trim()}" }
+            }
+        }
+        .None => fail .Hypervisor { message: "qemu-img not found ('$prog'); install qemu-utils or set VESSEL_QEMU_IMG" },
+    }
+}
+
+pub fn create_overlay(base: str, overlay: str) -> () needs { std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    run_qemu_img(create_overlay_args(base, overlay))?
+}
+
+pub fn convert(src: str, dst: str) -> () needs { std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    run_qemu_img(convert_args(src, dst))?
+}
+
+pub fn resize(path: str, size: str) -> () needs { std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    run_qemu_img(resize_args(path, size))?
+}
