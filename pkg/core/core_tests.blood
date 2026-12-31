@@ -1,0 +1,251 @@
+namespace vessel.core.tests
+
+test "box names are validated" {
+    assert vessel.core.valid_box_name("demo")
+    assert vessel.core.valid_box_name("a")
+    assert vessel.core.valid_box_name("test-box_1")
+    assert vessel.core.valid_box_name("01234567890123456789012345678901")
+    assert !vessel.core.valid_box_name("")
+    assert !vessel.core.valid_box_name("Demo")
+    assert !vessel.core.valid_box_name("-x")
+    assert !vessel.core.valid_box_name("_x")
+    assert !vessel.core.valid_box_name("a b")
+    assert !vessel.core.valid_box_name("a/b")
+    assert !vessel.core.valid_box_name("012345678901234567890123456789012")
+}
+
+test "store creates loads lists and destroys boxes" {
+    provide { std.sys.MemFs } {
+        let home = "/vh"
+        let spec = vessel.core.BoxSpec { name: "demo", created_at: 100 }
+        vessel.core.create(home, spec)?
+        assert vessel.core.exists(home, "demo")?
+        let loaded = vessel.core.load(home, "demo")?
+        assert loaded.name == "demo"
+        assert loaded.profile == .LinuxMin
+        assert loaded.cpus == 2
+        assert loaded.memory_mb == 1024
+        assert loaded.disk_gb == 8
+        assert loaded.created_at == 100
+        assert loaded.schema == vessel.core.SCHEMA
+
+        vessel.core.create(home, vessel.core.BoxSpec { name: "alpha" })?
+        let all = vessel.core.list(home)?
+        assert all.len() == 2
+        assert all[0].name == "alpha"
+        assert all[1].name == "demo"
+
+        vessel.core.destroy(home, "demo")?
+        assert !vessel.core.exists(home, "demo")?
+        let after = vessel.core.list(home)?
+        assert after.len() == 1
+        assert after[0].name == "alpha"
+    }
+}
+
+test "store refuses duplicate and invalid boxes" {
+    provide { std.sys.MemFs } {
+        let home = "/vh"
+        vessel.core.create(home, vessel.core.BoxSpec { name: "demo" })?
+
+        let dup = try vessel.core.create(home, vessel.core.BoxSpec { name: "demo" })
+        assert dup.is_err()
+        match dup {
+            .Err(.AlreadyExists { .. }) => ()
+            _ => assert false
+        }
+
+        let bad = try vessel.core.create(home, vessel.core.BoxSpec { name: "Bad Name" })
+        assert bad.is_err()
+        match bad {
+            .Err(.BadName { .. }) => ()
+            _ => assert false
+        }
+
+        let missing = try vessel.core.load(home, "nope")
+        assert missing.is_err()
+        match missing {
+            .Err(.NotFound { .. }) => ()
+            _ => assert false
+        }
+
+        let bad_disk = try vessel.core.create(home, vessel.core.BoxSpec { name: "zero", disk_gb: 0 })
+        assert bad_disk.is_err()
+        match bad_disk {
+            .Err(.BadManifest { .. }) => ()
+            _ => assert false
+        }
+
+        let gone = try vessel.core.destroy(home, "nope")
+        assert gone.is_err()
+    }
+}
+
+test "software is added removed and marked installed" {
+    provide { std.sys.MemFs } {
+        let home = "/vh"
+        vessel.core.create(home, vessel.core.BoxSpec { name: "demo" })?
+        let spec = vessel.core.load(home, "demo")?
+
+        let xterm = vessel.core.find("xterm") ?? vessel.core.apt_recipe("xterm")
+        vessel.core.add_software(mut spec, xterm, 500)?
+        let firefox = vessel.core.find("firefox") ?? vessel.core.apt_recipe("firefox")
+        vessel.core.add_software(mut spec, firefox, 501)?
+        assert spec.software.len() == 2
+
+        let dup = try vessel.core.add_software(mut spec, vessel.core.apt_recipe("xterm"), 502)
+        assert dup.is_err()
+        match dup {
+            .Err(.AlreadyExists { .. }) => ()
+            _ => assert false
+        }
+
+        assert vessel.core.software_index(spec, "firefox") == .Some(1)
+        assert vessel.core.find_software(spec, "gimp") == .None
+        if vessel.core.find_software(spec, "xterm") is .Some(sw) {
+            assert sw.recipe.packages[0] == "xterm"
+            assert !sw.installed
+        } else {
+            assert false
+        }
+
+        vessel.core.mark_installed(mut spec, "xterm", true)?
+        if vessel.core.find_software(spec, "xterm") is .Some(saved) {
+            assert saved.installed
+        } else {
+            assert false
+        }
+
+        vessel.core.remove_software(mut spec, "firefox")?
+        assert spec.software.len() == 1
+        assert vessel.core.software_index(spec, "firefox") == .None
+
+        vessel.core.save(home, spec)?
+        let reloaded = vessel.core.load(home, "demo")?
+        assert reloaded.software.len() == 1
+        assert reloaded.software[0].name == "xterm"
+        assert reloaded.software[0].installed
+        assert reloaded.software[0].added_at == 500
+        assert reloaded.software[0].recipe.id == "xterm"
+    }
+}
+
+test "manifest json round-trips every field" {
+    let recipe = vessel.core.Recipe {
+        id: "custom-app"
+        title: "Custom App"
+        runtime: .Wine
+        packages: ["wine", "wget"]
+        fetch: [vessel.core.FetchItem { url: "https://example.test/app.exe", file: "/root/app.exe" }]
+        install: ["wine /root/app.exe /S"]
+        run: ["wine", "/root/app.exe"]
+        env: [vessel.core.EnvVar { key: "WINEDEBUG", value: "-all" }]
+        width: 640
+        height: 480
+        notes: "round trip"
+    }
+    let spec = vessel.core.BoxSpec {
+        name: "roundtrip"
+        profile: .WindowsMin
+        cpus: 4
+        memory_mb: 2048
+        disk_gb: 16
+        created_at: 1798730000
+        software: [vessel.core.SoftwareSpec { name: "custom-app", installed: true, added_at: 1798730100, recipe }]
+    }
+    let text = std.json.encode(spec)
+    let back = std.json.decode<vessel.core.BoxSpec>(text)?
+    assert back.name == "roundtrip"
+    assert back.profile == .WindowsMin
+    assert back.cpus == 4
+    assert back.memory_mb == 2048
+    assert back.disk_gb == 16
+    assert back.software.len() == 1
+    assert back.software[0].installed
+    assert back.software[0].recipe.runtime == .Wine
+    assert back.software[0].recipe.fetch.len() == 1
+    assert back.software[0].recipe.fetch[0].url == "https://example.test/app.exe"
+    assert back.software[0].recipe.env[0].key == "WINEDEBUG"
+    assert back.software[0].recipe.env[0].value == "-all"
+    assert back.software[0].recipe.width == 640
+    assert back.software[0].recipe.height == 480
+}
+
+test "unknown manifest schema is refused" {
+    provide { std.sys.MemFs } {
+        let home = "/vh"
+        let spec = vessel.core.BoxSpec { name: "future", schema: 99 }
+        let r = try vessel.core.create(home, spec)
+        assert r.is_err()
+        match r {
+            .Err(.BadManifest { .. }) => ()
+            _ => assert false
+        }
+    }
+}
+
+test "custom recipes decode and are validated" {
+    let good = vessel.core.recipe_from_json("{\"id\":\"my-app\",\"title\":\"My App\",\"runtime\":\"Custom\",\"run\":[\"my-app\"]}")?
+    assert good.id == "my-app"
+    assert good.runtime == .Custom
+    assert good.width == 1024
+
+    let bad_json = try vessel.core.recipe_from_json("{not json")
+    assert bad_json.is_err()
+    match bad_json {
+        .Err(.BadRecipe { .. }) => ()
+        _ => assert false
+    }
+
+    let no_run = try vessel.core.recipe_from_json("{\"id\":\"no-run\",\"title\":\"No Run\"}")
+    assert no_run.is_err()
+    match no_run {
+        .Err(.BadRecipe { .. }) => ()
+        _ => assert false
+    }
+
+    let bad_id = try vessel.core.recipe_from_json("{\"id\":\"Bad ID\",\"title\":\"Bad\",\"run\":[\"x\"]}")
+    assert bad_id.is_err()
+}
+
+test "catalog has ten unique recipes and helpers build valid ones" {
+    let all = vessel.core.catalog()
+    assert all.len() == 10
+    for i in 0..all.len() {
+        vessel.core.validate_recipe(all[i])?
+        for j in 0..i {
+            assert all[i].id != all[j].id
+        }
+    }
+    assert vessel.core.find("xterm") is .Some(_)
+    assert vessel.core.find("firefox") is .Some(_)
+    assert vessel.core.find("notepadpp") is .Some(_)
+    assert vessel.core.find("nope") == .None
+
+    let apt = vessel.core.apt_recipe("htop")
+    assert apt.runtime == .Apt
+    assert apt.packages[0] == "htop"
+    assert apt.run[0] == "htop"
+    vessel.core.validate_recipe(apt)?
+
+    let exe = vessel.core.exe_recipe("tool", "https://example.test/tool.exe")
+    assert exe.runtime == .Wine
+    assert exe.fetch[0].file == "/root/tool.exe"
+    assert exe.run[0] == "wine"
+    vessel.core.validate_recipe(exe)?
+
+    let appimage = vessel.core.appimage_recipe("demo", "https://example.test/demo.AppImage")
+    assert appimage.runtime == .AppImage
+    assert appimage.fetch[0].executable
+    vessel.core.validate_recipe(appimage)?
+}
+
+test "paths follow the store layout" {
+    let home = "/data/vessel"
+    assert vessel.core.boxes_dir(home) == "/data/vessel/boxes"
+    assert vessel.core.box_dir(home, "demo") == "/data/vessel/boxes/demo"
+    assert vessel.core.manifest_path(home, "demo") == "/data/vessel/boxes/demo/box.json"
+    assert vessel.core.disk_path(home, "demo") == "/data/vessel/boxes/demo/disk.qcow2"
+    assert vessel.core.run_dir(home, "demo") == "/data/vessel/run/demo"
+    assert vessel.core.base_image_path(home, .LinuxMin) == "/data/vessel/images/linux-min/base.qcow2"
+}

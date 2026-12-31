@@ -1,0 +1,275 @@
+namespace vessel.core
+
+pub const DEFAULT_HOME_NAME: str = ".vessel"
+pub const MAX_NAME_LEN: u64 = 32
+
+/// Host-native path join (backslash on Windows, slash elsewhere).
+pub fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+pub fn valid_box_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > MAX_NAME_LEN { return false }
+    for i in 0..n {
+        let c = name.byte(i)
+        if i == 0 {
+            if !is_lower(c) && !is_digit(c) { return false }
+        } else {
+            if !is_lower(c) && !is_digit(c) && c != 95 && c != 45 { return false }
+        }
+    }
+    true
+}
+
+priv fn is_lower(c: u8) -> bool {
+    c >= 97 && c <= 122
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+/// `$VESSEL_HOME`, else `~/.vessel`, else `.vessel` in the working directory.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VESSEL_HOME") is .Some(v) {
+        if v.len() > 0 { return v.clone() }
+    }
+    if std.sys.home_dir() is .Some(h) {
+        return join_path(h, DEFAULT_HOME_NAME)
+    }
+    DEFAULT_HOME_NAME
+}
+
+pub fn boxes_dir(home: str) -> str {
+    join_path(home, "boxes")
+}
+
+pub fn images_dir(home: str) -> str {
+    join_path(home, "images")
+}
+
+pub fn cache_dir(home: str) -> str {
+    join_path(home, "cache")
+}
+
+pub fn run_root(home: str) -> str {
+    join_path(home, "run")
+}
+
+pub fn box_dir(home: str, name: str) -> str {
+    join_path(boxes_dir(home), name)
+}
+
+pub fn manifest_path(home: str, name: str) -> str {
+    join_path(box_dir(home, name), "box.json")
+}
+
+pub fn disk_path(home: str, name: str) -> str {
+    join_path(box_dir(home, name), "disk.qcow2")
+}
+
+pub fn run_dir(home: str, name: str) -> str {
+    join_path(run_root(home), name)
+}
+
+pub fn image_dir(home: str, profile: Profile) -> str {
+    join_path(images_dir(home), profile.id())
+}
+
+pub fn base_image_path(home: str, profile: Profile) -> str {
+    join_path(image_dir(home, profile), "base.qcow2")
+}
+
+pub fn base_kernel_path(home: str, profile: Profile) -> str {
+    join_path(image_dir(home, profile), "vmlinuz")
+}
+
+pub fn base_initrd_path(home: str, profile: Profile) -> str {
+    join_path(image_dir(home, profile), "initramfs.img")
+}
+
+pub fn validate_box(spec: BoxSpec) -> () fails { VesselError } {
+    if !valid_box_name(spec.name) { fail .BadName { name: spec.name.clone() } }
+    if spec.schema != SCHEMA {
+        fail .BadManifest { reason: "unsupported schema ${spec.schema} (this vessel understands schema $SCHEMA)" }
+    }
+    if spec.cpus == 0 || spec.cpus > 64 {
+        fail .BadManifest { reason: "cpus must be between 1 and 64" }
+    }
+    if spec.memory_mb < 128 || spec.memory_mb > 65536 {
+        fail .BadManifest { reason: "memory_mb must be between 128 and 65536" }
+    }
+    if spec.disk_gb == 0 || spec.disk_gb > 1024 {
+        fail .BadManifest { reason: "disk_gb must be between 1 and 1024" }
+    }
+    for i in 0..spec.software.len() {
+        let sw = spec.software[i]
+        if sw.name.len() == 0 {
+            fail .BadManifest { reason: "software entry $i has an empty name" }
+        }
+        for j in 0..i {
+            if spec.software[j].name == sw.name {
+                fail .BadManifest { reason: "duplicate software '${sw.name}'" }
+            }
+        }
+    }
+}
+
+pub fn exists(home: str, name: str) -> bool needs { std.sys.Fs } fails { VesselError } {
+    if !valid_box_name(name) { return false }
+    let path = manifest_path(home, name)
+    std.sys.Fs.exists(path) catch { e => fail io_err(path, e) }
+}
+
+/// Creates `boxes/<name>/box.json`. Refuses invalid names, invalid manifests, and
+/// boxes that already exist.
+pub fn create(home: str, spec: BoxSpec) -> () needs { std.sys.Fs } fails { VesselError } {
+    validate_box(spec)?
+    if exists(home, spec.name)? {
+        fail .AlreadyExists { what: "box '${spec.name}'" }
+    }
+    fs_make_dir_all(box_dir(home, spec.name))?
+    save(home, spec)?
+}
+
+/// Writes `box.json` atomically (temp file + rename inside the box directory).
+pub fn save(home: str, spec: BoxSpec) -> () needs { std.sys.Fs } fails { VesselError } {
+    validate_box(spec)?
+    let path = manifest_path(home, spec.name)
+    fs_make_dir_all(box_dir(home, spec.name))?
+    let compact = std.json.encode(spec)
+    let pretty = std.json.format_pretty(compact) catch {
+        e => fail .BadManifest { reason: "could not format manifest: ${std.json.Bad.format(e)}" },
+    }
+    let body = pretty
+    if !body.ends_with("\n") { body.push("\n") }
+    std.sys.Fs.write_atomic(path, body) catch { e => fail io_err(path, e) }
+}
+
+pub fn load(home: str, name: str) -> BoxSpec needs { std.sys.Fs } fails { VesselError } {
+    if !valid_box_name(name) { fail .BadName { name: name.clone() } }
+    let path = manifest_path(home, name)
+    let present = std.sys.Fs.exists(path) catch { e => fail io_err(path, e) }
+    if !present { fail .NotFound { what: "box '$name'" } }
+    let text = read_text_mapped(path)?
+    let spec = std.json.decode<BoxSpec>(text) catch {
+        b => fail .BadManifest { reason: "box '$name': ${std.json.Bad.format(b)}" },
+    }
+    validate_box(spec)?
+    if spec.name != name {
+        fail .BadManifest { reason: "box file '$name' contains a different box name '${spec.name}'" }
+    }
+    spec
+}
+
+/// Loads every box in `boxes/`, sorted by name. Directories without a `box.json` are
+/// ignored; a broken manifest fails the call.
+pub fn list(home: str) -> Vec<BoxSpec> needs { std.sys.Fs } fails { VesselError } {
+    let dir = boxes_dir(home)
+    let present = std.sys.Fs.exists(dir) catch { e => fail io_err(dir, e) }
+    let out = Vec.new<BoxSpec>()
+    if !present { return out }
+    let entries = std.sys.Fs.list(dir) catch { e => fail io_err(dir, e) }
+    for entry in entries {
+        let name = entry.name.clone()
+        if exists(home, name)? {
+            out.push(load(home, name)?)
+        }
+    }
+    out.sort_by { (a: BoxSpec, b: BoxSpec) -> std.Ordering => a.name.cmp(b.name) }
+    out
+}
+
+/// Removes `boxes/<name>` and `run/<name>`. Refuses missing boxes.
+pub fn destroy(home: str, name: str) -> () needs { std.sys.Fs } fails { VesselError } {
+    if !valid_box_name(name) { fail .BadName { name: name.clone() } }
+    let dir = box_dir(home, name)
+    if !exists(home, name)? { fail .NotFound { what: "box '$name'" } }
+    std.sys.Fs.remove_tree(dir) catch { e => fail io_err(dir, e) }
+    let run = run_dir(home, name)
+    let run_present = std.sys.Fs.exists(run) catch { e => fail io_err(run, e) }
+    if run_present {
+        std.sys.Fs.remove_tree(run) catch { e => fail io_err(run, e) }
+    }
+}
+
+pub fn software_index(spec: BoxSpec, name: str) -> Option<u64> {
+    for i in 0..spec.software.len() {
+        if spec.software[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_software(spec: BoxSpec, name: str) -> Option<SoftwareSpec> {
+    if software_index(spec, name) is .Some(i) {
+        return .Some(spec.software[i].clone())
+    }
+    .None
+}
+
+/// Adds a recipe snapshot to the box. Duplicate software names are refused.
+pub fn add_software(mut spec: BoxSpec, recipe: Recipe, now: i64) -> () fails { VesselError } {
+    validate_recipe(recipe)?
+    if software_index(spec, recipe.id) is .Some(_) {
+        fail .AlreadyExists { what: "software '${recipe.id}' in box '${spec.name}'" }
+    }
+    let name = recipe.id.clone()
+    spec.software.push(SoftwareSpec { name, installed: false, added_at: now, recipe: recipe.clone() })
+}
+
+pub fn remove_software(mut spec: BoxSpec, name: str) -> () fails { VesselError } {
+    if software_index(spec, name) == .None {
+        fail .NotFound { what: "software '$name' in box '${spec.name}'" }
+    }
+    spec.software.retain { (s: SoftwareSpec) -> bool => s.name != name }
+}
+
+pub fn mark_installed(mut spec: BoxSpec, name: str, installed: bool) -> () fails { VesselError } {
+    let idx = software_index(spec, name) ?? {
+        fail .NotFound { what: "software '$name' in box '${spec.name}'" }
+    }
+    spec.software[idx].installed = installed
+}
+
+pub fn validate_recipe(r: Recipe) -> () fails { VesselError } {
+    if r.id.len() == 0 {
+        fail .BadRecipe { reason: "recipe id is empty" }
+    }
+    for i in 0..r.id.len() {
+        let c = r.id.byte(i)
+        let ok = is_lower(c) || is_digit(c) || c == 95 || c == 45 || c == 46
+        if !ok {
+            fail .BadRecipe { reason: "recipe id '${r.id}' may only use [a-z0-9_.-]" }
+        }
+    }
+    if r.run.len() == 0 && r.runtime != .Custom {
+        fail .BadRecipe { reason: "recipe '${r.id}' has no run command" }
+    }
+    if r.width == 0 || r.width > 8192 || r.height == 0 || r.height > 8192 {
+        fail .BadRecipe { reason: "recipe '${r.id}' has an invalid window size" }
+    }
+}
+
+pub fn recipe_from_json(text: str) -> Recipe fails { VesselError } {
+    let recipe = std.json.decode<Recipe>(text) catch {
+        b => fail .BadRecipe { reason: std.json.Bad.format(b) },
+    }
+    validate_recipe(recipe)?
+    recipe
+}
+
+priv fn io_err(path: str, e: std.sys.IoError) -> VesselError {
+    VesselError.Io { path: path.clone(), message: "$e" }
+}
+
+priv fn read_text_mapped(path: str) -> str needs { std.sys.Fs } fails { VesselError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail VesselError.Io { path: path.clone(), message: "read failed" },
+        std.Malformed { .. } => fail VesselError.BadManifest { reason: "$path is not valid UTF-8" },
+    }
+}
+
+priv fn fs_make_dir_all(path: str) -> () needs { std.sys.Fs } fails { VesselError } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail io_err(path, e) }
+}

@@ -1,0 +1,141 @@
+namespace vessel.core
+
+/// Manifest schema version stored in every `box.json`.
+pub const SCHEMA: u32 = 1
+
+/// Guest base profile. `LinuxMin` is a headless Debian 12 minimal image with the
+/// Vessel agent; `WindowsMin` is reserved for Phase 7.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Profile {
+    LinuxMin,
+    WindowsMin,
+}
+
+pub fn Profile.id(p: Profile) -> str {
+    match p {
+        .LinuxMin => "linux-min",
+        .WindowsMin => "windows-min",
+    }
+}
+
+pub fn Profile.parse(text: str) -> Option<Profile> {
+    match text {
+        "linux-min" => .Some(.LinuxMin),
+        "windows-min" => .Some(.WindowsMin),
+        _ => .None,
+    }
+}
+
+/// How software is installed and launched inside the box.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Runtime {
+    Apt,
+    Apk,
+    Flatpak,
+    AppImage,
+    Wine,
+    Binary,
+    Custom,
+}
+
+pub fn Runtime.label(r: Runtime) -> str {
+    match r {
+        .Apt => "apt",
+        .Apk => "apk",
+        .Flatpak => "flatpak",
+        .AppImage => "appimage",
+        .Wine => "wine",
+        .Binary => "binary",
+        .Custom => "custom",
+    }
+}
+
+/// One environment variable passed to the app process in the guest.
+@derive(std.Json, Eq, Show)
+pub struct EnvVar {
+    pub key: str,
+    pub value: str,
+}
+
+/// A file the agent fetches inside the guest before installing/running (installer,
+/// AppImage, tarball). `file` is the absolute path inside the guest.
+@derive(std.Json, Eq, Show)
+pub struct FetchItem {
+    pub url: str,
+    pub file: str,
+    pub executable: bool = false,
+}
+
+/// A recipe describes one piece of software: what to install inside the guest and
+/// how to launch it. Recipes are data; the guest agent interprets them.
+@derive(std.Json, Eq, Show)
+pub struct Recipe {
+    pub id: str,
+    pub title: str,
+    pub runtime: Runtime = .Apt,
+    pub packages: Vec<str> = [],
+    pub install: Vec<str> = [],
+    pub run: Vec<str> = [],
+    pub env: Vec<EnvVar> = [],
+    pub fetch: Vec<FetchItem> = [],
+    pub width: u32 = 1024,
+    pub height: u32 = 720,
+    pub notes: str = "",
+}
+
+/// Software added to a box. The recipe is snapshotted at add time so catalog edits
+/// never change an existing box.
+@derive(std.Json, Eq, Show)
+pub struct SoftwareSpec {
+    pub name: str,
+    pub installed: bool = false,
+    pub added_at: i64 = 0,
+    pub recipe: Recipe,
+}
+
+/// The box manifest stored at `$VESSEL_HOME/boxes/<name>/box.json`.
+@derive(std.Json, Eq, Show)
+pub struct BoxSpec {
+    pub schema: u32 = SCHEMA,
+    pub name: str,
+    pub profile: Profile = .LinuxMin,
+    pub cpus: u32 = 2,
+    pub memory_mb: u32 = 1024,
+    pub disk_gb: u32 = 8,
+    pub created_at: i64 = 0,
+    pub software: Vec<SoftwareSpec> = [],
+}
+
+/// Everything that can go wrong in Vessel's own logic. Host I/O and service failures
+/// are wrapped into `Io` / `Hypervisor` / `Channel` / `Protocol` at the boundary.
+@derive(Show, Eq)
+pub enum VesselError {
+    NotFound { what: str },
+    AlreadyExists { what: str },
+    BadName { name: str },
+    BadManifest { reason: str },
+    BadRecipe { reason: str },
+    Usage { message: str },
+    Hypervisor { message: str },
+    Channel { message: str },
+    Protocol { message: str },
+    Unsupported { message: str },
+    Io { path: str, message: str },
+}
+
+/// One-line human message for a `VesselError` (used by the CLI).
+pub fn VesselError.message(e: VesselError) -> str {
+    match e {
+        .NotFound { what } => "not found: $what",
+        .AlreadyExists { what } => "already exists: $what",
+        .BadName { name } => "invalid box name '$name': use 1-32 characters [a-z0-9_-], starting with a letter or digit",
+        .BadManifest { reason } => "invalid box manifest: $reason",
+        .BadRecipe { reason } => "invalid recipe: $reason",
+        .Usage { message } => "usage: $message",
+        .Hypervisor { message } => "hypervisor: $message",
+        .Channel { message } => "channel: $message",
+        .Protocol { message } => "protocol: $message",
+        .Unsupported { message } => "unsupported: $message",
+        .Io { path, message } => "io error at $path: $message",
+    }
+}

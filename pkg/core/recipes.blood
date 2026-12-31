@@ -1,0 +1,175 @@
+namespace vessel.core
+
+/// Built-in software catalog. Every entry is data: the guest agent runs `install`
+/// (after installing `packages` with the runtime's package manager), then launches
+/// `run` inside a private headless X display.
+pub fn catalog() -> Vec<Recipe> {
+    let out = Vec.new<Recipe>()
+    out.push(Recipe {
+        id: "xterm"
+        title: "XTerm"
+        runtime: .Apt
+        packages: ["xterm"]
+        run: ["xterm"]
+        width: 800
+        height: 500
+        notes: "Terminal emulator; the smallest GUI app for smoke tests"
+    })
+    out.push(Recipe {
+        id: "firefox"
+        title: "Firefox ESR"
+        runtime: .Apt
+        packages: ["firefox-esr"]
+        run: ["firefox-esr"]
+        width: 1280
+        height: 800
+        notes: "Debian's Firefox Extended Support Release"
+    })
+    out.push(Recipe {
+        id: "gimp"
+        title: "GIMP"
+        runtime: .Apt
+        packages: ["gimp"]
+        run: ["gimp"]
+        width: 1280
+        height: 800
+        notes: "Image editor"
+    })
+    out.push(Recipe {
+        id: "vlc"
+        title: "VLC"
+        runtime: .Apt
+        packages: ["vlc"]
+        run: ["vlc"]
+        width: 1100
+        height: 700
+        notes: "Media player"
+    })
+    out.push(Recipe {
+        id: "galculator"
+        title: "Galculator"
+        runtime: .Apt
+        packages: ["galculator"]
+        run: ["galculator"]
+        width: 420
+        height: 560
+        notes: "Small calculator; quick to install"
+    })
+    out.push(Recipe {
+        id: "mousepad"
+        title: "Mousepad"
+        runtime: .Apt
+        packages: ["mousepad"]
+        run: ["mousepad"]
+        width: 900
+        height: 600
+        notes: "Lightweight text editor"
+    })
+    out.push(Recipe {
+        id: "inkscape"
+        title: "Inkscape"
+        runtime: .Apt
+        packages: ["inkscape"]
+        run: ["inkscape"]
+        width: 1280
+        height: 800
+        notes: "Vector graphics editor"
+    })
+    out.push(Recipe {
+        id: "libreoffice-writer"
+        title: "LibreOffice Writer"
+        runtime: .Apt
+        packages: ["libreoffice-writer"]
+        run: ["libreoffice", "--writer"]
+        width: 1280
+        height: 800
+        notes: "Word processor"
+    })
+    out.push(Recipe {
+        id: "notepadpp"
+        title: "Notepad++ (Wine)"
+        runtime: .Wine
+        packages: ["wine", "wget"]
+        fetch: [FetchItem {
+            url: "https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.6.9/npp.8.6.9.Installer.x64.exe"
+            file: "/root/npp-installer.exe"
+        }]
+        install: ["wine /root/npp-installer.exe /S"]
+        run: ["wine", "/root/.wine/drive_c/Program Files/Notepad++/notepad++.exe"]
+        width: 1024
+        height: 720
+        notes: "Windows editor through Wine"
+    })
+    out.push(Recipe {
+        id: "7zip"
+        title: "7-Zip (Wine)"
+        runtime: .Wine
+        packages: ["wine", "wget"]
+        fetch: [FetchItem {
+            url: "https://www.7-zip.org/a/7z2408-x64.exe"
+            file: "/root/7zip-installer.exe"
+        }]
+        install: ["wine /root/7zip-installer.exe /S"]
+        run: ["wine", "/root/.wine/drive_c/Program Files/7-Zip/7zFM.exe"]
+        width: 900
+        height: 600
+        notes: "Windows archiver through Wine"
+    })
+    out
+}
+
+pub fn find(id: str) -> Option<Recipe> {
+    let all = catalog()
+    for i in 0..all.len() {
+        if all[i].id == id { return .Some(all[i].clone()) }
+    }
+    .None
+}
+
+/// Recipe for an arbitrary Debian package: `vessel add <box> --apt <pkg>`.
+pub fn apt_recipe(pkg: str) -> Recipe {
+    Recipe {
+        id: pkg.clone()
+        title: pkg.clone()
+        runtime: .Apt
+        packages: [pkg.clone()]
+        run: [pkg.clone()]
+        width: 1024
+        height: 720
+        notes: "Added from the command line with --apt"
+    }
+}
+
+/// Recipe for a single Windows executable run through Wine: `vessel add <box> --exe <url>`.
+/// Works for portable single-file executables; installers that need answers should use
+/// a recipe file with explicit `install` steps.
+pub fn exe_recipe(name: str, url: str) -> Recipe {
+    let file = "/root/${name}.exe"
+    Recipe {
+        id: name.clone()
+        title: name.clone()
+        runtime: .Wine
+        packages: ["wine", "wget"]
+        fetch: [FetchItem { url: url.clone(), file: file.clone() }]
+        run: ["wine", file]
+        width: 1024
+        height: 720
+        notes: "Windows executable added from the command line with --exe"
+    }
+}
+
+/// Recipe for a self-contained Linux AppImage: `vessel add <box> --appimage <url>`.
+pub fn appimage_recipe(name: str, url: str) -> Recipe {
+    let file = "/root/${name}.AppImage"
+    Recipe {
+        id: name.clone()
+        title: name.clone()
+        runtime: .AppImage
+        packages: ["wget", "libfuse2"]
+        fetch: [FetchItem { url: url.clone(), file: file.clone(), executable: true }]
+        run: [file]
+        width: 1024
+        height: 720
+        notes: "AppImage added from the command line with --appimage"
+    }
+}
