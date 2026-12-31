@@ -1,0 +1,223 @@
+namespace vessel.hypervisor.tests
+
+priv fn test_plan(accel: vessel.hypervisor.Accel, disk: str) -> vessel.hypervisor.LaunchPlan {
+    vessel.hypervisor.LaunchPlan {
+        box: "demo"
+        qemu: "qemu-system-x86_64"
+        accel
+        cpus: 2
+        memory_mb: 1024
+        media: vessel.hypervisor.BootMedia { disk: disk.clone() }
+        channel_port: 4567
+        qmp_port: 4568
+        pid_path: "/home/u/.vessel/run/demo/qemu.pid"
+        console_log: "/home/u/.vessel/run/demo/console.log"
+    }
+}
+
+priv fn index_of(args: Vec<str>, needle: str) -> i64 {
+    for i in 0..args.len() {
+        if args[i] == needle { return i.to_i64() }
+    }
+    -1
+}
+
+test "argv is headless and wires channel, qmp, disk, and pidfile" {
+    let args = vessel.hypervisor.qemu_argv(test_plan(.Tcg, "/home/u/.vessel/boxes/demo/disk.qcow2"))
+    assert index_of(args, "-display") >= 0
+    assert args[index_of(args, "-display").to_u64() + 1] == "none"
+    assert args[index_of(args, "-vga").to_u64() + 1] == "none"
+    assert index_of(args, "-nodefaults") >= 0
+    assert index_of(args, "-no-user-config") >= 0
+    assert args[index_of(args, "-name").to_u64() + 1] == "vessel-demo"
+    assert args[index_of(args, "-machine").to_u64() + 1] == "q35,accel=tcg"
+    assert args[index_of(args, "-cpu").to_u64() + 1] == "max"
+    assert args[index_of(args, "-smp").to_u64() + 1] == "2"
+    assert args[index_of(args, "-m").to_u64() + 1] == "1024"
+    assert args[index_of(args, "-drive").to_u64() + 1] == "if=virtio,format=qcow2,file=/home/u/.vessel/boxes/demo/disk.qcow2"
+    assert args[index_of(args, "-netdev").to_u64() + 1] == "user,id=net0"
+    assert args[index_of(args, "-device").to_u64() + 1] == "virtio-net-pci,netdev=net0"
+    assert index_of(args, "virtio-serial-pci,id=vser0") >= 0
+    assert args[index_of(args, "-chardev").to_u64() + 1] == "socket,id=vch0,host=127.0.0.1,port=4567"
+    assert index_of(args, "virtserialport,chardev=vch0,name=vessel.ctl") >= 0
+    assert args[index_of(args, "-qmp").to_u64() + 1] == "tcp:127.0.0.1:4568,server=on,wait=off"
+    assert args[index_of(args, "-pidfile").to_u64() + 1] == "/home/u/.vessel/run/demo/qemu.pid"
+    assert args[index_of(args, "-serial").to_u64() + 1] == "file:/home/u/.vessel/run/demo/console.log"
+
+    assert index_of(args, "-vnc") < 0
+    assert index_of(args, "-spice") < 0
+    assert index_of(args, "-full-screen") < 0
+    assert index_of(args, "-daemonize") < 0
+}
+
+test "argv uses host cpu for hardware accelerators and omits empty disks" {
+    let kvm = vessel.hypervisor.qemu_argv(test_plan(.Kvm, ""))
+    assert kvm[index_of(kvm, "-machine").to_u64() + 1] == "q35,accel=kvm"
+    assert kvm[index_of(kvm, "-cpu").to_u64() + 1] == "host"
+    assert index_of(kvm, "-drive") < 0
+
+    let whpx = vessel.hypervisor.qemu_argv(test_plan(.Whpx, "/d.qcow2"))
+    assert whpx[index_of(whpx, "-machine").to_u64() + 1] == "q35,accel=whpx"
+    assert whpx[index_of(whpx, "-cpu").to_u64() + 1] == "host"
+
+    let line = vessel.hypervisor.qemu_command_line(test_plan(.Tcg, ""))
+    assert line.starts_with("qemu-system-x86_64 -name vessel-demo")
+    assert line.contains("-display none")
+    assert line.contains("-nodefaults")
+}
+
+test "argv boots direct kernel and initramfs when the profile has no disk image" {
+    let plan = vessel.hypervisor.LaunchPlan {
+        box: "demo"
+        qemu: "qemu-system-x86_64"
+        accel: .Tcg
+        cpus: 2
+        memory_mb: 1024
+        media: vessel.hypervisor.BootMedia {
+            kernel: "/home/u/.vessel/images/linux-min/vmlinuz"
+            initrd: "/home/u/.vessel/images/linux-min/initramfs.img"
+            append: "console=ttyS0 rdinit=/vessel-init quiet"
+        }
+        channel_port: 4567
+        qmp_port: 4568
+        pid_path: "/home/u/.vessel/run/demo/qemu.pid"
+    }
+    let args = vessel.hypervisor.qemu_argv(plan)
+    assert index_of(args, "-drive") < 0
+    assert args[index_of(args, "-kernel").to_u64() + 1] == "/home/u/.vessel/images/linux-min/vmlinuz"
+    assert args[index_of(args, "-initrd").to_u64() + 1] == "/home/u/.vessel/images/linux-min/initramfs.img"
+    assert args[index_of(args, "-append").to_u64() + 1] == "console=ttyS0 rdinit=/vessel-init quiet"
+    assert index_of(args, "-display") >= 0
+}
+
+test "accelerator resolution prefers hardware and honors overrides" {
+    assert vessel.hypervisor.resolve_accel(.Auto, .Linux, true) == .Kvm
+    assert vessel.hypervisor.resolve_accel(.Auto, .Linux, false) == .Tcg
+    assert vessel.hypervisor.resolve_accel(.Auto, .Windows, false) == .Whpx
+    assert vessel.hypervisor.resolve_accel(.Auto, .MacOs, false) == .Hvf
+    assert vessel.hypervisor.resolve_accel(.Auto, .Other, true) == .Tcg
+    assert vessel.hypervisor.resolve_accel(.Tcg, .Linux, true) == .Tcg
+    assert vessel.hypervisor.resolve_accel(.Kvm, .Windows, false) == .Kvm
+    assert vessel.hypervisor.Accel.parse("tcg") == .Some(.Tcg)
+    assert vessel.hypervisor.Accel.parse("whpx") == .Some(.Whpx)
+    assert vessel.hypervisor.Accel.parse("quantum") == .None
+    assert vessel.hypervisor.Accel.id(.Hvf) == "hvf"
+    assert vessel.hypervisor.HostOs.id(.MacOs) == "macos"
+}
+
+test "qmp line parser recognizes replies events and garbage" {
+    match vessel.hypervisor.parse_qmp_line("{\"QMP\":{\"version\":{\"qemu\":{\"major\":9}}}}") {
+        .Greeting => ()
+        _ => assert false
+    }
+    match vessel.hypervisor.parse_qmp_line("{\"return\":{\"status\":\"running\"}}") {
+        .Success { raw } => assert raw.contains("running"),
+        _ => assert false
+    }
+    match vessel.hypervisor.parse_qmp_line("{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"nope\"}}") {
+        .Failure { class, desc } => {
+            assert class == "CommandNotFound"
+            assert desc == "nope"
+        }
+        _ => assert false
+    }
+    match vessel.hypervisor.parse_qmp_line("{\"event\":\"STOP\",\"data\":{}}") {
+        .Event { name } => assert name == "STOP",
+        _ => assert false
+    }
+    match vessel.hypervisor.parse_qmp_line("not json at all") {
+        .Unknown => ()
+        _ => assert false
+    }
+    match vessel.hypervisor.parse_qmp_line("{\"something\":1}") {
+        .Unknown => ()
+        _ => assert false
+    }
+}
+
+test "qmp client handshakes queries and quits against a scripted socket" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = vessel.hypervisor.connect_qmp(port, 1000)?
+        defer client.close()
+        let server_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+        let script = "{\"QMP\":{\"version\":{}}}\r\n{\"return\":{}}\r\n{\"event\":\"RESUME\",\"data\":{}}\r\n{\"return\":{\"status\":\"running\",\"running\":true}}\r\n{\"return\":{}}\r\n"
+        std.sys.Net.send(server_fd, script)?
+        client.handshake()?
+        let status = client.query_status()?
+        assert status == "running"
+        client.quit()?
+    }
+}
+
+test "qmp client surfaces remote errors and bad replies" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = vessel.hypervisor.connect_qmp(port, 1000)?
+        defer client.close()
+        let server_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+        let script = "{\"QMP\":{\"version\":{}}}\r\n{\"error\":{\"class\":\"CommandNotFound\",\"desc\":\"nope\"}}\r\n"
+        std.sys.Net.send(server_fd, script)?
+        let hs = try client.handshake()
+        assert hs.is_err()
+        match hs {
+            .Err(.Remote { class, .. }) => assert class == "CommandNotFound",
+            _ => assert false,
+        }
+    }
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = vessel.hypervisor.connect_qmp(port, 1000)?
+        defer client.close()
+        let server_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+        let script = "{\"QMP\":{\"version\":{}}}\r\n{\"return\":{}}\r\n{\"return\":{\"unexpected\":true}}\r\n"
+        std.sys.Net.send(server_fd, script)?
+        client.handshake()?
+        let status = try client.query_status()
+        assert status.is_err()
+        match status {
+            .Err(.BadReply { .. }) => ()
+            _ => assert false,
+        }
+    }
+}
+
+test "status and stop are safe with no run state" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let home = "/vh"
+        let st = vessel.hypervisor.status(home, "demo")
+        assert st == .Stopped
+        let stopped = vessel.hypervisor.stop(home, "demo", 100)
+        assert stopped == .NotRunning
+        let paths = vessel.hypervisor.run_paths(home, "demo")
+        assert paths.run_dir == "/vh/run/demo"
+        assert paths.qmp_port == "/vh/run/demo/qmp.port"
+        assert paths.log == "/vh/run/demo/qemu.log"
+    }
+}
+
+test "status reports stale state when qmp port file points nowhere" {
+    provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.SystemProcess } {
+        let home = "/vh"
+        std.sys.Fs.make_dir_all("/vh/run/demo")?
+        std.sys.write_text("/vh/run/demo/qmp.port", "1")?
+        std.sys.write_text("/vh/run/demo/qemu.pid", "4242")?
+        let st = vessel.hypervisor.status(home, "demo")
+        match st {
+            .Stale { pid } => assert pid == 4242,
+            _ => assert false,
+        }
+        let stopped = vessel.hypervisor.stop(home, "demo", 50)
+        assert stopped == .NotRunning
+        assert !std.sys.Fs.exists("/vh/run/demo")?
+    }
+}

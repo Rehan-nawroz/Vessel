@@ -1,0 +1,168 @@
+namespace vessel.hypervisor
+
+@derive(Copy, Eq, Show)
+pub enum Accel {
+    Auto,
+    Tcg,
+    Kvm,
+    Whpx,
+    Hvf,
+}
+
+pub fn Accel.parse(text: str) -> Option<Accel> {
+    match text {
+        "auto" => .Some(.Auto),
+        "tcg" => .Some(.Tcg),
+        "kvm" => .Some(.Kvm),
+        "whpx" => .Some(.Whpx),
+        "hvf" => .Some(.Hvf),
+        _ => .None,
+    }
+}
+
+pub fn Accel.id(a: Accel) -> str {
+    match a {
+        .Auto => "auto",
+        .Tcg => "tcg",
+        .Kvm => "kvm",
+        .Whpx => "whpx",
+        .Hvf => "hvf",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostOs {
+    Linux,
+    Windows,
+    MacOs,
+    Other,
+}
+
+pub fn host_os() -> HostOs {
+    match std.os.target() {
+        .Linux => .Linux,
+        .Windows => .Windows,
+        .MacOs => .MacOs,
+        _ => .Other,
+    }
+}
+
+pub fn HostOs.id(h: HostOs) -> str {
+    match h {
+        .Linux => "linux",
+        .Windows => "windows",
+        .MacOs => "macos",
+        .Other => "other",
+    }
+}
+
+/// Picks the accelerator to try first. `.Auto` prefers the host's hardware
+/// accelerator; `start` falls back to TCG if QEMU cannot use it.
+pub fn resolve_accel(requested: Accel, host: HostOs, kvm_available: bool) -> Accel {
+    if requested != .Auto { return requested }
+    match host {
+        .Linux => if kvm_available { .Kvm } else { .Tcg },
+        .Windows => .Whpx,
+        .MacOs => .Hvf,
+        .Other => .Tcg,
+    }
+}
+
+/// What the VM boots from: a qcow2 overlay, a direct kernel + initramfs (lightweight
+/// profiles), both, or nothing (an empty VM used for plumbing checks).
+@derive(Eq, Show)
+pub struct BootMedia {
+    pub disk: str = ""
+    pub kernel: str = ""
+    pub initrd: str = ""
+    pub append: str = ""
+}
+
+/// Everything the QEMU command line needs. Kept as plain data so the argv can be
+/// snapshot-tested without touching a VM.
+pub struct LaunchPlan {
+    pub box: str
+    pub qemu: str
+    pub accel: Accel
+    pub cpus: u32
+    pub memory_mb: u32
+    pub media: BootMedia
+    pub channel_port: u16
+    pub qmp_port: u16
+    pub pid_path: str
+    pub console_log: str = ""
+}
+
+/// Builds the headless QEMU arguments (without the program name).
+/// `-display none -vga none -nodefaults` guarantees no window, no VGA device and no
+/// default NIC/disk; the only outputs are the QMP loopback socket, the virtio-serial
+/// channel to the host, and the qcow2 overlay.
+pub fn qemu_argv(plan: LaunchPlan) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("-name")
+    args.push("vessel-${plan.box}")
+    args.push("-machine")
+    args.push("q35,accel=${Accel.id(plan.accel)}")
+    args.push("-cpu")
+    if plan.accel == .Tcg {
+        args.push("max")
+    } else {
+        args.push("host")
+    }
+    args.push("-smp")
+    args.push("${plan.cpus}")
+    args.push("-m")
+    args.push("${plan.memory_mb}")
+    args.push("-nodefaults")
+    args.push("-display")
+    args.push("none")
+    args.push("-vga")
+    args.push("none")
+    args.push("-no-user-config")
+    if plan.media.disk.len() > 0 {
+        args.push("-drive")
+        args.push("if=virtio,format=qcow2,file=${plan.media.disk}")
+    }
+    if plan.media.kernel.len() > 0 {
+        args.push("-kernel")
+        args.push(plan.media.kernel.clone())
+        if plan.media.initrd.len() > 0 {
+            args.push("-initrd")
+            args.push(plan.media.initrd.clone())
+        }
+        if plan.media.append.len() > 0 {
+            args.push("-append")
+            args.push(plan.media.append.clone())
+        }
+    }
+    args.push("-netdev")
+    args.push("user,id=net0")
+    args.push("-device")
+    args.push("virtio-net-pci,netdev=net0")
+    args.push("-device")
+    args.push("virtio-serial-pci,id=vser0")
+    args.push("-chardev")
+    args.push("socket,id=vch0,host=127.0.0.1,port=${plan.channel_port}")
+    args.push("-device")
+    args.push("virtserialport,chardev=vch0,name=vessel.ctl")
+    args.push("-qmp")
+    args.push("tcp:127.0.0.1:${plan.qmp_port},server=on,wait=off")
+    args.push("-pidfile")
+    args.push(plan.pid_path.clone())
+    if plan.console_log.len() > 0 {
+        args.push("-serial")
+        args.push("file:${plan.console_log}")
+    }
+    args
+}
+
+/// Full command line for logs and error messages.
+pub fn qemu_command_line(plan: LaunchPlan) -> str {
+    let out = plan.qemu.clone()
+    let args = qemu_argv(plan)
+    for a in args {
+        out.push(" ")
+        out.push(a)
+    }
+    out
+}

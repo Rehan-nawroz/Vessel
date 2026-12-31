@@ -1,0 +1,334 @@
+namespace vessel.hypervisor
+
+/// Host capabilities reported by `vessel doctor` and used to pick an accelerator.
+pub struct HostProbe {
+    pub qemu: str
+    pub qemu_found: bool
+    pub qemu_version: str
+    pub host_os: HostOs
+    pub default_accel: Accel
+    pub kvm_available: bool
+}
+
+pub struct RunPaths {
+    pub run_dir: str
+    pub qmp_port: str
+    pub channel_port: str
+    pub pid: str
+    pub log: str
+    pub console: str
+}
+
+pub struct RunningVm {
+    pub box: str
+    pub pid: u32
+    pub qmp_port: u16
+    pub channel_port: u16
+    pub accel: Accel
+    pub log_path: str
+}
+
+@derive(Eq, Show)
+pub enum BoxStatus {
+    Stopped,
+    Running { pid: u32, qmp_status: str, qmp_port: u16 },
+    Stale { pid: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum StopOutcome {
+    Stopped,
+    NotRunning,
+}
+
+pub fn run_paths(home: str, box: str) -> RunPaths {
+    let dir = vessel.core.run_dir(home, box)
+    let qmp_port = vessel.core.join_path(dir, "qmp.port")
+    let channel_port = vessel.core.join_path(dir, "channel.port")
+    let pid = vessel.core.join_path(dir, "qemu.pid")
+    let log = vessel.core.join_path(dir, "qemu.log")
+    let console = vessel.core.join_path(dir, "console.log")
+    RunPaths { run_dir: dir.clone(), qmp_port, channel_port, pid, log, console }
+}
+
+/// Checks for QEMU and host acceleration support.
+pub fn probe() -> HostProbe needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let qemu_name = std.sys.Env.var("VESSEL_QEMU") ?? "qemu-system-x86_64"
+    let cmd = std.sys.command(qemu_name)
+    std.sys.arg(mut cmd, "--version")
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let found = if out is .Some(_) { true } else { false }
+    let version = if out is .Some(o) {
+        let lines = o.stdout.lines()
+        if lines.len() > 0 { lines[0].clone() } else { "" }
+    } else {
+        ""
+    }
+    let kvm = std.sys.Fs.exists("/dev/kvm") catch { std.sys.IoError { .. } => false }
+    let host = host_os()
+    HostProbe {
+        qemu: qemu_name.clone()
+        qemu_found: found
+        qemu_version: version
+        host_os: host
+        default_accel: resolve_accel(.Auto, host, kvm)
+        kvm_available: kvm
+    }
+}
+
+/// Picks a free loopback port by binding port 0 and closing the listener.
+pub fn pick_free_port() -> u16 needs { std.sys.Net } fails { vessel.core.VesselError } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => fail .Hypervisor { message: "cannot pick a loopback port: $e" },
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Hypervisor { message: "cannot read the picked port: $e" }
+        },
+    }
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+priv fn log_tail(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(t) {
+        if t.len() > 800 {
+            return t[t.len() - 800..].clone()
+        }
+        return t.clone()
+    }
+    ""
+}
+
+priv fn write_run_file(path: str, text: str) -> () needs { std.sys.Fs } fails { vessel.core.VesselError } {
+    std.sys.write_text(path, text) catch {
+        e => fail .Io { path: path.clone(), message: "$e" },
+    }
+}
+
+priv fn clean_run_dir(paths: RunPaths) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.remove_tree(paths.run_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Launches QEMU with the generated argv, waits for QMP, and returns the running VM.
+priv fn launch(plan: LaunchPlan, paths: RunPaths, box: str) -> RunningVm needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock } fails { vessel.core.VesselError } {
+    std.sys.Fs.make_dir_all(paths.run_dir) catch {
+        e => fail .Io { path: paths.run_dir.clone(), message: "$e" },
+    }
+    let cmd = std.sys.command(plan.qemu)
+    let argv = qemu_argv(plan)
+    for a in argv {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: paths.log.clone() }
+        stderr: .File { path: paths.log.clone(), append: true }
+        own_group: false
+        reset_sigpipe: false
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => fail .Hypervisor { message: "cannot spawn ${plan.qemu}: $e" },
+    }
+    let detached = child.detach()
+    let pid = match move detached {
+        .Ok(pid) => pid,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: failed, error } = move e
+            failed.abort()
+            fail .Hypervisor { message: "cannot detach QEMU: $error" }
+        }
+    }
+    write_run_file(paths.qmp_port, "${plan.qmp_port}")?
+    write_run_file(paths.channel_port, "${plan.channel_port}")?
+    write_run_file(paths.pid, "${pid}")?
+
+    let qmp = connect_qmp(plan.qmp_port, 4000) catch {
+        e => fail .Hypervisor { message: "QEMU did not open QMP on port ${plan.qmp_port}: ${QmpError.message(e)}\n${log_tail(paths.log)}" },
+    }
+    defer qmp.close()
+    let hs = try qmp.handshake()
+    if hs is .Err(e) {
+        fail .Hypervisor { message: "QMP handshake failed: ${QmpError.message(e)}\n${log_tail(paths.log)}" }
+    }
+    let state = try qmp.query_status()
+    let status = match state {
+        .Ok(s) => s,
+        .Err(e) => fail .Hypervisor { message: "QMP query-status failed: ${QmpError.message(e)}" },
+    }
+    if status != "running" && status != "paused" && status != "prelaunch" {
+        fail .Hypervisor { message: "QEMU reported unexpected status '$status'" }
+    }
+    RunningVm { box: box.clone(), pid, qmp_port: plan.qmp_port, channel_port: plan.channel_port, accel: plan.accel, log_path: paths.log.clone() }
+}
+
+/// Starts a box headless. Tries the preferred accelerator, then falls back to TCG
+/// when QEMU cannot use it. `channel_port` is the already-bound listener port the
+/// QEMU channel chardev dials. `media` may be empty for an empty VM.
+pub fn start(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_port: u16, media: BootMedia) -> RunningVm needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Env, std.sys.Clock } fails { vessel.core.VesselError } {
+    let existing = status(home, spec.name)
+    if existing is .Running { pid, .. } {
+        fail .AlreadyExists { what: "running box '${spec.name}' (pid $pid); stop it first with: vessel stop ${spec.name}" }
+    }
+    let paths = run_paths(home, spec.name)
+    if std.sys.Fs.exists(paths.run_dir) catch { std.sys.IoError { .. } => false } {
+        let _ = clean_run_dir(paths)
+    }
+    let info = probe()
+    if !info.qemu_found {
+        fail .Hypervisor { message: "QEMU not found ('${info.qemu}'); install qemu-system-x86_64 or set VESSEL_QEMU" }
+    }
+    let preferred = resolve_accel(accel, info.host_os, info.kvm_available)
+    let attempts = Vec.new<Accel>()
+    attempts.push(preferred)
+    if preferred != .Tcg { attempts.push(.Tcg) }
+    let last_error = ""
+    for i in 0..attempts.len() {
+        let qmp_port = pick_free_port()?
+        let plan = LaunchPlan {
+            box: spec.name.clone()
+            qemu: info.qemu.clone()
+            accel: attempts[i]
+            cpus: spec.cpus
+            memory_mb: spec.memory_mb
+            media: media.clone()
+            channel_port
+            qmp_port
+            pid_path: paths.pid.clone()
+            console_log: paths.console.clone()
+        }
+        let outcome = try launch(plan, paths, spec.name)
+        match outcome {
+            .Ok(vm) => return vm,
+            .Err(e) => {
+                last_error = vessel.core.VesselError.message(e)
+                let _ = clean_run_dir(paths)
+            }
+        }
+    }
+    fail .Hypervisor { message: "could not start QEMU: $last_error" }
+}
+
+priv fn read_port(path: str) -> u16 needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(t) {
+        let parsed: Option<u64> = try std.num.parse_u64(t.trim())
+        if parsed is .Some(n) { return n.to_u16() }
+    }
+    0
+}
+
+priv fn read_pid(path: str) -> u32 needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(t) {
+        let parsed: Option<u64> = try std.num.parse_u64(t.trim())
+        if parsed is .Some(n) { return n.to_u32() }
+    }
+    0
+}
+
+/// Reports whether a box's VM is alive, by asking QMP. A pid/port file whose QMP
+/// socket no longer answers is `.Stale`.
+pub fn status(home: str, box: str) -> BoxStatus needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let paths = run_paths(home, box)
+    let port = read_port(paths.qmp_port)
+    let pid = read_pid(paths.pid)
+    if port == 0 { return .Stopped }
+    let conn = try connect_qmp(port, 250)
+    match conn {
+        .Ok(qmp) => {
+            defer qmp.close()
+            let hs = try qmp.handshake()
+            if hs is .Err(_) { return .Stale { pid } }
+            let st = try qmp.query_status()
+            match st {
+                .Ok(qmp_status) => .Running { pid, qmp_status, qmp_port: port },
+                .Err(_) => .Stale { pid },
+            }
+        }
+        .Err(_) => .Stale { pid },
+    }
+}
+
+priv fn force_kill(pid: u32) needs { std.sys.Process } {
+    if pid == 0 { return }
+    if std.os.target() is .Windows {
+        let cmd = std.sys.command("taskkill")
+        std.sys.arg(mut cmd, "/PID")
+        std.sys.arg(mut cmd, "${pid}")
+        std.sys.arg(mut cmd, "/T")
+        std.sys.arg(mut cmd, "/F")
+        let outcome: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if outcome is .None { return }
+    } else {
+        let cmd = std.sys.command("kill")
+        std.sys.arg(mut cmd, "-9")
+        std.sys.arg(mut cmd, "${pid}")
+        let outcome: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if outcome is .None { return }
+    }
+}
+
+/// Stops a running box: QMP `quit`, wait for the process to let go of QMP, force-kill
+/// the pid if it does not exit within `timeout_ms`, then clean `run/<box>/`.
+pub fn stop(home: str, box: str, timeout_ms: u64) -> StopOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let paths = run_paths(home, box)
+    let port = read_port(paths.qmp_port)
+    let pid = read_pid(paths.pid)
+    if port == 0 {
+        let _ = clean_run_dir(paths)
+        return .NotRunning
+    }
+    let connected = false
+    let conn = try connect_qmp(port, 500)
+    match conn {
+        .Ok(qmp) => {
+            let hs = try qmp.handshake()
+            if hs is .Ok(_) {
+                connected = true
+                let quit_result: Result<str, QmpError> = try qmp.execute("quit")
+                match quit_result {
+                    .Ok(_) => ()
+                    .Err(.Closed) => ()
+                    .Err(.Io { .. }) => ()
+                    .Err(.BadReply { .. }) => ()
+                    .Err(.Timeout { .. }) => ()
+                    .Err(.Remote { .. }) => ()
+                }
+            }
+            qmp.close()
+        }
+        .Err(_) => ()
+    }
+    if !connected {
+        let _ = clean_run_dir(paths)
+        return .NotRunning
+    }
+    loop (waited: u64 = 0) {
+        let probe_conn: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move probe_conn {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                if waited >= timeout_ms {
+                    force_kill(pid)
+                    break
+                }
+                std.time.sleep(std.time.millis(25))
+                continue(waited + 25)
+            }
+            .None => break,
+        }
+    }
+    let _ = clean_run_dir(paths)
+    .Stopped
+}

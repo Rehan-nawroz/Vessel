@@ -1,0 +1,179 @@
+namespace vessel.hypervisor
+
+// Minimal QMP (QEMU Machine Protocol) client: line-delimited JSON over loopback TCP.
+// Used for lifecycle only: query-status, stop, cont, system_powerdown, quit.
+@derive(Eq, Show)
+pub enum QmpError {
+    Io { message: str },
+    Timeout { what: str },
+    Closed,
+    BadReply { message: str },
+    Remote { class: str, desc: str },
+}
+
+pub fn QmpError.message(e: QmpError) -> str {
+    match e {
+        .Io { message } => "io error: $message",
+        .Timeout { what } => "timed out $what",
+        .Closed => "QMP connection closed",
+        .BadReply { message } => "bad QMP reply: $message",
+        .Remote { class, desc } => "QMP error $class: $desc",
+    }
+}
+
+@derive(Eq, Show)
+pub enum QmpMessage {
+    Greeting,
+    Success { raw: str },
+    Failure { class: str, desc: str },
+    Event { name: str },
+    Unknown,
+}
+
+/// Parses one QMP JSON line into the small set of shapes Vessel cares about.
+pub fn parse_qmp_line(line: str) -> QmpMessage {
+    let cursor = std.json.Cursor.new(line)
+    let ret = cursor.get_field("return") catch { std.json.Bad { .. } => .None }
+    if ret is .Some(_) { return .Success { raw: line.clone() } }
+    let err = cursor.get_field("error") catch { std.json.Bad { .. } => .None }
+    if err is .Some(ec) {
+        let class: Option<str> = try { ec.field("class")?.as_str()? }
+        let desc: Option<str> = try { ec.field("desc")?.as_str()? }
+        return .Failure { class: (class ?? "GenericError").clone(), desc: (desc ?? "").clone() }
+    }
+    let ev = cursor.get_field("event") catch { std.json.Bad { .. } => .None }
+    if ev is .Some(e) {
+        let name: Option<str> = try e.as_str()
+        return .Event { name: (name ?? "").clone() }
+    }
+    let greeting = cursor.get_field("QMP") catch { std.json.Bad { .. } => .None }
+    if greeting is .Some(_) { return .Greeting }
+    .Unknown
+}
+
+pub struct QmpClient {
+    fd: std.os.Fd
+    buf: Vec<u8>
+    next_id: u64
+}
+
+priv fn find_byte(b: [u8], needle: u8) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// Dials the QMP socket, retrying until `timeout_ms` (QEMU needs a moment to bind).
+pub fn connect_qmp(port: u16, timeout_ms: u64) -> QmpClient needs { std.sys.Net, std.sys.Clock } fails { QmpError } {
+    loop (waited: u64 = 0) {
+        let attempt: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        match move attempt {
+            .Some(fd) => return QmpClient { fd, buf: Vec.new(), next_id: 1 },
+            .None => {
+                if waited >= timeout_ms {
+                    fail .Timeout { what: "connecting to QMP on port $port" }
+                }
+                std.time.sleep(std.time.millis(25))
+                continue(waited + 25)
+            }
+        }
+    }
+}
+
+pub fn QmpClient.close(move c: QmpClient) needs { std.sys.Net } {
+    let QmpClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn QmpClient.send_raw(mut c: QmpClient, text: str) needs { std.sys.Net } fails { QmpError } {
+    let line = "${text}\r\n"
+    std.sys.Net.send(c.fd, line) catch {
+        e => fail .Io { message: "$e" },
+    }
+}
+
+/// Reads one `\n`-terminated JSON line from the socket.
+pub fn QmpClient.read_line(mut c: QmpClient) -> str needs { std.sys.Net } fails { QmpError } {
+    loop {
+        if find_byte(c.buf.view_of(), 10) is .Some(idx) {
+            let raw = c.buf.slice(0, idx)
+            let rest = c.buf.slice(idx + 1, c.buf.len())
+            c.buf = rest
+            let text = std.text.from_utf8(raw) catch {
+                std.Malformed { at } => fail .BadReply { message: "QMP line is not UTF-8 at byte $at" },
+            }
+            return text.trim().clone()
+        }
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv(c.fd, mut into) catch {
+            e => fail .Io { message: "$e" },
+        }
+        if n == 0 { fail .Closed }
+        c.buf.push_bytes(into.view_of())
+    }
+}
+
+/// Consumes the greeting and negotiates `qmp_capabilities`.
+pub fn QmpClient.handshake(mut c: QmpClient) needs { std.sys.Net } fails { QmpError } {
+    let greeting = c.read_line()?
+    match parse_qmp_line(greeting) {
+        .Greeting => ()
+        _ => fail .BadReply { message: "expected QMP greeting, got: $greeting" },
+    }
+    c.send_raw("{\"execute\":\"qmp_capabilities\"}")?
+    loop {
+        let line = c.read_line()?
+        match parse_qmp_line(line) {
+            .Success { .. } => return,
+            .Event { .. } => continue,
+            .Failure { class, desc } => fail .Remote { class, desc },
+            _ => fail .BadReply { message: "unexpected QMP reply: $line" },
+        }
+    }
+}
+
+/// Runs a QMP command and returns the raw JSON line of the `return` reply.
+/// Asynchronous `event` lines are skipped; an `error` reply fails `.Remote`.
+pub fn QmpClient.execute(mut c: QmpClient, command: str) -> str needs { std.sys.Net } fails { QmpError } {
+    let id = c.next_id
+    c.next_id += 1
+    c.send_raw("{\"execute\":\"${command}\",\"id\":${id}}")?
+    loop {
+        let line = c.read_line()?
+        match parse_qmp_line(line) {
+            .Success { raw } => return raw,
+            .Event { .. } => continue,
+            .Greeting => continue,
+            .Failure { class, desc } => fail .Remote { class, desc },
+            .Unknown => fail .BadReply { message: "unexpected QMP reply: $line" },
+        }
+    }
+}
+
+pub fn QmpClient.query_status(mut c: QmpClient) -> str needs { std.sys.Net } fails { QmpError } {
+    let raw = c.execute("query-status")?
+    let cursor = std.json.Cursor.new(raw)
+    let ret = cursor.get_field("return") catch { std.json.Bad { .. } => .None }
+    if ret is .Some(r) {
+        let status: Option<str> = try { r.field("status")?.as_str()? }
+        if status is .Some(s) { return s.clone() }
+    }
+    fail .BadReply { message: "query-status reply has no return.status" }
+}
+
+pub fn QmpClient.quit(mut c: QmpClient) needs { std.sys.Net } fails { QmpError } {
+    let _ = c.execute("quit")?
+}
+
+pub fn QmpClient.stop_vm(mut c: QmpClient) needs { std.sys.Net } fails { QmpError } {
+    let _ = c.execute("stop")?
+}
+
+pub fn QmpClient.cont_vm(mut c: QmpClient) needs { std.sys.Net } fails { QmpError } {
+    let _ = c.execute("cont")?
+}
+
+pub fn QmpClient.powerdown(mut c: QmpClient) needs { std.sys.Net } fails { QmpError } {
+    let _ = c.execute("system_powerdown")?
+}
