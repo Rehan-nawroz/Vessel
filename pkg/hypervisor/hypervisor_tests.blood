@@ -153,6 +153,25 @@ test "qmp client handshakes queries and quits against a scripted socket" {
     }
 }
 
+test "qmp human monitor runs savevm and returns monitor text" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = vessel.hypervisor.connect_qmp(port, 1000)?
+        defer client.close()
+        let server_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+        let script = "{\"QMP\":{\"version\":{} }}\r\n{\"return\":{} }\r\n{\"return\":\"\" }\r\n{\"return\":\"List of snapshots present on all disks:\\n\" }\r\n"
+        std.sys.Net.send(server_fd, script)?
+        client.handshake()?
+        let saved = client.human_monitor("savevm clean")?
+        assert saved == ""
+        let listed = client.human_monitor("info snapshots")?
+        assert listed.contains("List of snapshots")
+    }
+}
+
 test "qmp client surfaces remote errors and bad replies" {
     provide { std.sys.Host } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -220,4 +239,114 @@ test "status reports stale state when qmp port file points nowhere" {
         assert stopped == .NotRunning
         assert !std.sys.Fs.exists("/vh/run/demo")?
     }
+}
+
+test "provision argv boots headless from a disk with cloud-init smbios seed" {
+    let plan = vessel.hypervisor.ProvisionPlan {
+        name: "provision"
+        qemu: "qemu-system-x86_64"
+        accel: .Tcg
+        cpus: 2
+        memory_mb: 2048
+        disk: "/home/u/.vessel/images/linux-min/build/provision.qcow2"
+        smbios: "ds=nocloud-net;seedfrom=http://10.0.2.2:3456/"
+        console_log: "/home/u/.vessel/images/linux-min/build/console.log"
+    }
+    let args = vessel.hypervisor.provision_argv(plan)
+    assert args[index_of(args, "-display").to_u64() + 1] == "none"
+    assert index_of(args, "-nodefaults") >= 0
+    assert args[index_of(args, "-drive").to_u64() + 1] == "if=virtio,format=qcow2,file=/home/u/.vessel/images/linux-min/build/provision.qcow2"
+    assert args[index_of(args, "-smbios").to_u64() + 1] == "type=1,serial=ds=nocloud-net;seedfrom=http://10.0.2.2:3456/"
+    assert index_of(args, "-no-reboot") >= 0
+    assert args[index_of(args, "-serial").to_u64() + 1] == "file:/home/u/.vessel/images/linux-min/build/console.log"
+    assert index_of(args, "-vnc") < 0
+    assert index_of(args, "-chardev") < 0
+}
+
+test "qemu-img argument builders create overlays convert and resize" {
+    let create = vessel.hypervisor.create_overlay_args("/img/base.qcow2", "/box/disk.qcow2")
+    assert create.len() == 8
+    assert create[0] == "create"
+    assert create[1] == "-f"
+    assert create[2] == "qcow2"
+    assert create[3] == "-b"
+    assert create[4] == "/img/base.qcow2"
+    assert create[5] == "-F"
+    assert create[6] == "qcow2"
+    assert create[7] == "/box/disk.qcow2"
+
+    let convert = vessel.hypervisor.convert_args("/work/provision.qcow2", "/img/base.qcow2")
+    assert convert.len() == 7
+    assert convert[0] == "convert"
+    assert convert[5] == "/work/provision.qcow2"
+    assert convert[6] == "/img/base.qcow2"
+
+    let resize = vessel.hypervisor.resize_args("/work/provision.qcow2", "8G")
+    assert resize.len() == 3
+    assert resize[0] == "resize"
+    assert resize[2] == "8G"
+}
+
+test "opt-in features stay off by default and appear only when requested" {
+    let media = vessel.hypervisor.BootMedia { disk: "/boxes/demo/disk.qcow2" }
+    let plain = vessel.hypervisor.LaunchPlan {
+        box: "demo",
+        qemu: "qemu-system-x86_64",
+        accel: .Tcg,
+        cpus: 2,
+        memory_mb: 1024,
+        media,
+        channel_port: 41000,
+        qmp_port: 41001,
+        pid_path: "/run/demo/qemu.pid",
+    }
+    let args = vessel.hypervisor.qemu_argv(plain)
+    assert args[index_of(args, "-netdev").to_u64() + 1] == "user,id=net0"
+    assert index_of(args, "-virtfs") < 0
+    assert index_of(args, "virtio-gpu-pci") < 0
+    assert index_of(args, "intel-hda") < 0
+
+    let opts = vessel.hypervisor.RunOptions {
+        hostfwd: "tcp:127.0.0.1:2222-:22",
+        share: "/home/u/share",
+        gpu: true,
+        audio: true,
+    }
+    let rich = vessel.hypervisor.LaunchPlan {
+        box: "demo",
+        qemu: "qemu-system-x86_64",
+        accel: .Tcg,
+        cpus: 2,
+        memory_mb: 1024,
+        media: vessel.hypervisor.BootMedia { disk: "/boxes/demo/disk.qcow2" },
+        channel_port: 41000,
+        qmp_port: 41001,
+        pid_path: "/run/demo/qemu.pid",
+        hostfwd: opts.hostfwd.clone(),
+        share: opts.share.clone(),
+        gpu: opts.gpu,
+        audio: opts.audio,
+    }
+    let rargs = vessel.hypervisor.qemu_argv(rich)
+    assert rargs[index_of(rargs, "-netdev").to_u64() + 1] == "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22"
+    assert rargs[index_of(rargs, "-virtfs").to_u64() + 1] == "local,path=/home/u/share,mount_tag=vessel,security_model=none,readonly=on,id=vessel"
+    assert index_of(rargs, "virtio-gpu-pci") >= 0
+    assert index_of(rargs, "intel-hda") >= 0
+    assert index_of(rargs, "hda-duplex") >= 0
+    assert index_of(rargs, "-display") >= 0
+    assert rargs[index_of(rargs, "-display").to_u64() + 1] == "none"
+}
+
+test "snapshot names and qemu-img snapshot listing args" {
+    assert vessel.hypervisor.valid_snapshot_name("clean")
+    assert vessel.hypervisor.valid_snapshot_name("before_install-1")
+    assert !vessel.hypervisor.valid_snapshot_name("")
+    assert !vessel.hypervisor.valid_snapshot_name("-bad")
+    assert !vessel.hypervisor.valid_snapshot_name("Bad")
+    assert !vessel.hypervisor.valid_snapshot_name("has space")
+    let args = vessel.hypervisor.snapshot_list_args("/boxes/demo/disk.qcow2")
+    assert args.len() == 3
+    assert args[0] == "snapshot"
+    assert args[1] == "-l"
+    assert args[2] == "/boxes/demo/disk.qcow2"
 }
