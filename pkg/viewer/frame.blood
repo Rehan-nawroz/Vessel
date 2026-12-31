@@ -1,0 +1,104 @@
+namespace vessel.viewer
+
+/// Host-side copy of the guest display: BGRA8888 pixels (`b, g, r, a`), row-major.
+pub struct FrameBuffer {
+    pub width: u32
+    pub height: u32
+    pub pixels: std.bytes.Bytes
+    pub dirty: bool
+}
+
+pub fn FrameBuffer.new(width: u32, height: u32) -> FrameBuffer {
+    let n = width.to_u64() * height.to_u64() * 4u64
+    FrameBuffer { width, height, pixels: std.bytes.Bytes.zeroed(n), dirty: false }
+}
+
+/// Resizes the buffer to `width` x `height`, clearing it, when the guest display changes size.
+pub fn FrameBuffer.resize(mut fb: FrameBuffer, width: u32, height: u32) {
+    if fb.width == width && fb.height == height { return }
+    let n = width.to_u64() * height.to_u64() * 4u64
+    fb.width = width
+    fb.height = height
+    fb.pixels = std.bytes.Bytes.zeroed(n)
+    fb.dirty = true
+}
+
+/// Applies a decoded `FramePacket` tile to the buffer; returns true when pixels were written.
+pub fn FrameBuffer.apply(mut fb: FrameBuffer, p: vessel.wire.FramePacket) -> bool {
+    if p.width == 0u32 || p.height == 0u32 || p.w == 0u32 || p.h == 0u32 { return false }
+    if fb.width != p.width || fb.height != p.height {
+        FrameBuffer.resize(mut fb, p.width, p.height)
+    }
+    if p.pixels.len() != p.expected_pixels() { return false }
+    if p.x.to_u64() + p.w.to_u64() > fb.width.to_u64() { return false }
+    if p.y.to_u64() + p.h.to_u64() > fb.height.to_u64() { return false }
+    let row_bytes = p.w.to_u64() * 4u64
+    let row = 0u64
+    while row < p.h.to_u64() {
+        let src_from = row * row_bytes
+        let dst_at = ((p.y.to_u64() + row) * fb.width.to_u64() + p.x.to_u64()) * 4u64
+        std.bytes.Bytes.copy_from_slice(mut fb.pixels, dst_at, p.pixels.view_of(), src_from, row_bytes)
+        row += 1u64
+    }
+    fb.dirty = true
+    true
+}
+
+/// Writes straight-alpha sRGB RGBA8 pixels for texture upload (BGRA source, alpha forced opaque).
+pub fn FrameBuffer.write_rgba(fb: FrameBuffer, mut out: std.bytes.Bytes) {
+    let total = fb.width.to_u64() * fb.height.to_u64() * 4u64
+    if total == 0u64 || std.bytes.Bytes.len(out) != total { return }
+    let dst = std.bytes.Bytes.slice_mut(mut out, 0, total)
+    let src = std.bytes.Bytes.view_of(fb.pixels)
+    let i = 0u64
+    while i < total {
+        dst[i] = src[i + 2u64]
+        dst[i + 1u64] = src[i + 1u64]
+        dst[i + 2u64] = src[i]
+        dst[i + 3u64] = 255u8
+        i += 4u64
+    }
+}
+
+/// Integer-scaled, letterboxed placement of the guest display inside a window.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub guest_w: u32 = 0
+    pub guest_h: u32 = 0
+    pub scale: u32 = 1
+    pub disp_w: f32 = 0.0
+    pub disp_h: f32 = 0.0
+}
+
+/// Fits a `guest_w` x `guest_h` display into `win_w` x `win_h` logical points using the largest
+/// whole-number scale that fits (never below 1x).
+pub fn fit_viewport(guest_w: u32, guest_h: u32, win_w: f32, win_h: f32) -> Viewport {
+    if guest_w == 0u32 || guest_h == 0u32 || win_w <= 0.0 || win_h <= 0.0 {
+        return Viewport {}
+    }
+    let sx = win_w / guest_w.to_f32()
+    let sy = win_h / guest_h.to_f32()
+    let raw = if sx < sy { sx } else { sy }
+    let scale = if raw < 1.0 { 1u32 } else { raw.to_u32() }
+    Viewport {
+        guest_w,
+        guest_h,
+        scale,
+        disp_w: guest_w.to_f32() * scale.to_f32(),
+        disp_h: guest_h.to_f32() * scale.to_f32(),
+    }
+}
+
+/// Maps a point in logical points relative to the displayed frame to a clamped guest pixel.
+pub fn guest_point(vp: Viewport, x: f32, y: f32) -> (i32, i32) {
+    if vp.guest_w == 0u32 || vp.guest_h == 0u32 || vp.disp_w <= 0.0 || vp.disp_h <= 0.0 {
+        return (0, 0)
+    }
+    let gx = x * vp.guest_w.to_f32() / vp.disp_w
+    let gy = y * vp.guest_h.to_f32() / vp.disp_h
+    let max_x = vp.guest_w.to_i32() - 1
+    let max_y = vp.guest_h.to_i32() - 1
+    let ix = if gx < 0.0 { 0 } else if gx > max_x.to_f32() { max_x } else { gx.to_i32() }
+    let iy = if gy < 0.0 { 0 } else if gy > max_y.to_f32() { max_y } else { gy.to_i32() }
+    (ix, iy)
+}
