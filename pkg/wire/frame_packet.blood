@@ -4,10 +4,12 @@ namespace vessel.wire
 pub const FRAME_HEADER_LEN: u64 = 28
 pub const FORMAT_BGRA8888: u8 = 0
 pub const ENCODING_RAW: u8 = 0
+pub const ENCODING_LZ4: u8 = 1
 
 /// A dirty rectangle of the session's virtual display. `width`/`height` are the full
 /// display size; `x`/`y`/`w`/`h` select the pixels carried in `pixels` (row-major BGRA,
-/// 4 bytes per pixel, no padding).
+/// 4 bytes per pixel, no padding). `encoding` is `ENCODING_RAW` (pixels as-is) or
+/// `ENCODING_LZ4` (pixels are an LZ4 frame that decompresses to `w*h*4` bytes).
 @derive(Eq, Show)
 pub struct FramePacket {
     pub width: u32
@@ -32,14 +34,18 @@ pub fn validate_frame_packet(p: FramePacket) -> Result<(), WireError> {
     if p.x.to_u64() + p.w.to_u64() > p.width.to_u64() { return .Err(.Malformed { at: 16 }) }
     if p.y.to_u64() + p.h.to_u64() > p.height.to_u64() { return .Err(.Malformed { at: 20 }) }
     if p.format != FORMAT_BGRA8888 { return .Err(.Malformed { at: 24 }) }
-    if p.encoding != ENCODING_RAW { return .Err(.Malformed { at: 25 }) }
-    if p.pixels.len() != p.expected_pixels() { return .Err(.Malformed { at: 28 }) }
+    if p.encoding == ENCODING_RAW {
+        if p.pixels.len() != p.expected_pixels() { return .Err(.Malformed { at: 28 }) }
+    } else if p.encoding == ENCODING_LZ4 {
+        if p.pixels.len() == 0 || p.pixels.len() > p.expected_pixels() { return .Err(.Malformed { at: 28 }) }
+    } else {
+        return .Err(.Malformed { at: 25 })
+    }
     .Ok(())
 }
 
-pub fn encode_frame_packet(p: FramePacket) -> Result<Vec<u8>, WireError> {
-    validate_frame_packet(p)?
-    let total = FRAME_HEADER_LEN + p.pixels.len()
+fn frame_bytes(p: FramePacket, encoding: u8, pixels: [u8]) -> Vec<u8> {
+    let total = FRAME_HEADER_LEN + pixels.len()
     let out = std.bytes.Bytes.with_capacity(total)
     out.push_u32_le(p.width)
     out.push_u32_le(p.height)
@@ -48,11 +54,35 @@ pub fn encode_frame_packet(p: FramePacket) -> Result<Vec<u8>, WireError> {
     out.push_u32_le(p.w)
     out.push_u32_le(p.h)
     out.push_byte(p.format)
-    out.push_byte(p.encoding)
+    out.push_byte(encoding)
     out.push_byte(0)
     out.push_byte(0)
-    out.push_bytes(p.pixels.view_of())
-    .Ok(std.bytes.Bytes.into_vec(move out))
+    out.push_bytes(pixels)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_frame_packet(p: FramePacket) -> Result<Vec<u8>, WireError> {
+    validate_frame_packet(p)?
+    .Ok(frame_bytes(p, ENCODING_RAW, p.pixels.view_of()))
+}
+
+/// Encodes a raw pixel packet with an LZ4 frame payload. Returns `.None` when the
+/// compressed form is not smaller than the raw one, so callers can fall back.
+pub fn encode_frame_packet_lz4(p: FramePacket) -> Result<Option<Vec<u8>>, WireError> {
+    validate_frame_packet(p)?
+    if p.encoding != ENCODING_RAW { return .Ok(.None) }
+    let compressed = lz4.compress_frame(p.pixels.view_of())
+    if compressed.len() == 0 || compressed.len() >= p.pixels.len() { return .Ok(.None) }
+    .Ok(.Some(frame_bytes(p, ENCODING_LZ4, compressed.view_of())))
+}
+
+/// Encodes a raw pixel packet as LZ4 when that is smaller, else raw.
+pub fn encode_frame_packet_best(p: FramePacket) -> Result<Vec<u8>, WireError> {
+    match encode_frame_packet_lz4(p) {
+        .Ok(.Some(bytes)) => .Ok(bytes),
+        .Ok(.None) => encode_frame_packet(p),
+        .Err(e) => .Err(e),
+    }
 }
 
 pub fn decode_frame_packet(bytes: [u8]) -> Result<FramePacket, WireError> {
@@ -65,13 +95,18 @@ pub fn decode_frame_packet(bytes: [u8]) -> Result<FramePacket, WireError> {
     let h = read_u32_le(bytes, 20)
     let format = bytes[24]
     let encoding = bytes[25]
-    let pixels_len = bytes.len() - FRAME_HEADER_LEN
+    let payload = bytes[FRAME_HEADER_LEN..bytes.len()]
     let expected = w.to_u64() * h.to_u64() * 4
-    if encoding == ENCODING_RAW && pixels_len != expected {
-        return .Err(.Malformed { at: 28 })
+    let pixels: Vec<u8> = if encoding == ENCODING_LZ4 {
+        let out: Option<Vec<u8>> = try lz4.decompress_frame(payload, expected)
+        let decoded = out ?? return .Err(.Malformed { at: 28 })
+        if decoded.len() != expected { return .Err(.Malformed { at: 28 }) }
+        decoded
+    } else {
+        if payload.len() != expected { return .Err(.Malformed { at: 28 }) }
+        payload.to_vec()
     }
-    let pixels = bytes[FRAME_HEADER_LEN..bytes.len()].to_vec()
-    let p = FramePacket { width, height, x, y, w, h, format, encoding, pixels }
+    let p = FramePacket { width, height, x, y, w, h, format, encoding: ENCODING_RAW, pixels }
     validate_frame_packet(p)?
     .Ok(p)
 }
