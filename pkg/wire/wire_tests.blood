@@ -1,0 +1,333 @@
+namespace vessel.wire.tests
+
+test "kind codes are unique and round-trip" {
+    let kinds = [
+        vessel.wire.Kind.Hello,
+        vessel.wire.Kind.StartApp,
+        vessel.wire.Kind.Input,
+        vessel.wire.Kind.Resize,
+        vessel.wire.Kind.StopApp,
+        vessel.wire.Kind.Shutdown,
+        vessel.wire.Kind.Ping,
+        vessel.wire.Kind.InstallApp,
+        vessel.wire.Kind.Ready,
+        vessel.wire.Kind.AppStarted,
+        vessel.wire.Kind.Frame,
+        vessel.wire.Kind.AppExited,
+        vessel.wire.Kind.Error,
+        vessel.wire.Kind.Pong,
+        vessel.wire.Kind.InstallProgress,
+        vessel.wire.Kind.Installed,
+    ]
+    for i in 0..kinds.len() {
+        let code = vessel.wire.Kind.code(kinds[i])
+        assert vessel.wire.Kind.from_code(code) == .Some(kinds[i])
+        assert vessel.wire.Kind.is_host_to_guest(kinds[i]) == (code < 32)
+        for j in 0..i {
+            assert vessel.wire.Kind.code(kinds[j]) != code
+        }
+    }
+    assert vessel.wire.Kind.from_code(0) == .None
+    assert vessel.wire.Kind.from_code(31) == .None
+    assert vessel.wire.Kind.code(.InstallApp) == 8
+    assert vessel.wire.Kind.is_host_to_guest(.InstallApp)
+    assert vessel.wire.Kind.from_code(40) == .None
+}
+
+test "frame encodes header fields little-endian" {
+    let payload = std.bytes.of_str("hi")
+    let f = vessel.wire.Frame { kind: .StartApp, seq: 258, session: 7, payload }
+    let bytes = vessel.wire.encode(f)
+    assert bytes.len() == 18
+    assert bytes[0] == 86
+    assert bytes[1] == 83
+    assert bytes[2] == 1
+    assert bytes[3] == 2
+    assert bytes[4] == 2
+    assert bytes[5] == 1
+    assert bytes[6] == 0
+    assert bytes[7] == 0
+    assert bytes[8] == 7
+    assert bytes[12] == 2
+    assert bytes[16] == 104
+    assert bytes[17] == 105
+    let back = vessel.wire.decode(bytes.view_of())?
+    assert back.kind == .StartApp
+    assert back.seq == 258
+    assert back.session == 7
+    assert back.payload.len() == 2
+    assert back.payload[0] == 104
+}
+
+test "decode rejects bad frames without trapping" {
+    let good = vessel.wire.encode(vessel.wire.Frame { kind: .Ping, seq: 1, session: 0, payload: Vec.new() })
+    assert good.len() == 16
+
+    let bad_magic = good.clone()
+    bad_magic[0] = 0
+    match vessel.wire.decode(bad_magic.view_of()) {
+        .Err(.BadMagic { .. }) => ()
+        _ => assert false
+    }
+
+    let bad_version = good.clone()
+    bad_version[2] = 9
+    match vessel.wire.decode(bad_version.view_of()) {
+        .Err(.BadVersion { version }) => assert version == 9,
+        _ => assert false
+    }
+
+    let bad_kind = good.clone()
+    bad_kind[3] = 99
+    match vessel.wire.decode(bad_kind.view_of()) {
+        .Err(.UnknownKind { code }) => assert code == 99,
+        _ => assert false
+    }
+
+    let too_big = good.clone()
+    too_big[12] = 0
+    too_big[13] = 0
+    too_big[14] = 0
+    too_big[15] = 64
+    match vessel.wire.decode(too_big.view_of()) {
+        .Err(.TooLarge { .. }) => ()
+        _ => assert false
+    }
+
+    let short = good.slice(0, 10)
+    match vessel.wire.decode(short.view_of()) {
+        .Err(.Truncated) => ()
+        _ => assert false
+    }
+
+    let header_only = good.slice(0, 16)
+    let with_len = header_only
+    with_len[12] = 5
+    match vessel.wire.decode(with_len.view_of()) {
+        .Err(.Truncated) => ()
+        _ => assert false
+    }
+}
+
+test "reader handles partial chunks and multiple frames" {
+    let a = vessel.wire.encode(vessel.wire.Frame { kind: .Hello, seq: 1, session: 0, payload: std.bytes.of_str("{\"proto\":1}") })
+    let b = vessel.wire.encode(vessel.wire.Frame { kind: .Ping, seq: 2, session: 0, payload: std.bytes.of_str("{\"nonce\":9}") })
+    let joined = std.bytes.Bytes.new()
+    joined.push_bytes(a.view_of())
+    joined.push_bytes(b.view_of())
+    let all = std.bytes.Bytes.into_vec(move joined)
+
+    let reader = vessel.wire.Reader.new()
+    let half = all.slice(0, 7)
+    vessel.wire.Reader.push(mut reader, half.view_of())
+    let none_yet = vessel.wire.Reader.next(mut reader)?
+    assert none_yet.is_none()
+
+    let rest = all.slice(7, 27)
+    vessel.wire.Reader.push(mut reader, rest.view_of())
+    let first = vessel.wire.Reader.next(mut reader)?
+    if first is .Some(f) {
+        assert f.kind == .Hello
+        assert f.seq == 1
+        assert f.payload.len() == 11
+    } else {
+        assert false
+    }
+    assert vessel.wire.Reader.next(mut reader)?.is_none()
+
+    let tail = all.slice(27, all.len())
+    vessel.wire.Reader.push(mut reader, tail.view_of())
+    let second = vessel.wire.Reader.next(mut reader)?
+    if second is .Some(f) {
+        assert f.kind == .Ping
+        assert f.seq == 2
+    } else {
+        assert false
+    }
+    assert vessel.wire.Reader.buffered(reader) == 0
+}
+
+test "reader never traps on random bytes" {
+    let state: u64 = 0x9E3779B97F4A7C15
+    let junk = Vec.new<u8>()
+    for i in 0..512 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let byte = (state & 255).to_u8()
+        junk.push(byte)
+    }
+    let reader = vessel.wire.Reader.new()
+    vessel.wire.Reader.push(mut reader, junk.view_of())
+    let result = vessel.wire.Reader.next(mut reader)
+    assert result.is_err()
+    match result {
+        .Err(.BadMagic { .. }) | .Err(.BadVersion { .. }) | .Err(.UnknownKind { .. }) | .Err(.TooLarge { .. }) | .Err(.Truncated) | .Err(.Malformed { .. }) => ()
+        .Ok(_) => ()
+    }
+}
+
+test "reader skips a valid frame then reports garbage after it" {
+    let good = vessel.wire.encode(vessel.wire.Frame { kind: .Pong, seq: 3, session: 1, payload: Vec.new() })
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(good.view_of())
+    buf.push_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    let all = std.bytes.Bytes.into_vec(move buf)
+    let reader = vessel.wire.Reader.new()
+    vessel.wire.Reader.push(mut reader, all.view_of())
+    let first = vessel.wire.Reader.next(mut reader)?
+    assert first is .Some(_)
+    let second = vessel.wire.Reader.next(mut reader)
+    assert second.is_err()
+    match second {
+        .Err(.BadMagic { .. }) => ()
+        _ => assert false
+    }
+}
+
+test "every message round-trips through json payloads" {
+    let hello = vessel.wire.from_json<vessel.wire.Hello>(vessel.wire.json_bytes(vessel.wire.Hello {}).view_of())?
+    assert hello.proto == 1
+
+    let start = vessel.wire.StartApp {
+        session: 3
+        argv: ["firefox-esr", "--new-window"]
+        env: [vessel.wire.EnvPair { key: "MOZ_HEADLESS", value: "0" }]
+        width: 1280
+        height: 800
+        title: "Firefox"
+    }
+    let start_back = vessel.wire.from_json<vessel.wire.StartApp>(vessel.wire.json_bytes(start).view_of())?
+    assert start_back.session == 3
+    assert start_back.argv.len() == 2
+    assert start_back.argv[1] == "--new-window"
+    assert start_back.env[0].key == "MOZ_HEADLESS"
+    assert start_back.width == 1280
+    assert start_back.height == 800
+    assert start_back.title == "Firefox"
+
+    let input = vessel.wire.Input {
+        session: 3
+        events: [
+            .PointerMove { x: 10, y: 20 },
+            .Button { button: 1, down: true },
+            .Scroll { dy: -3 },
+            .Key { keysym: 65293, down: false },
+            .Text { text: "hi" },
+        ]
+    }
+    let input_back = vessel.wire.from_json<vessel.wire.Input>(vessel.wire.json_bytes(input).view_of())?
+    assert input_back.events.len() == 5
+    match input_back.events[0] {
+        .PointerMove { x, y } => {
+            assert x == 10
+            assert y == 20
+        }
+        _ => assert false,
+    }
+    match input_back.events[1] {
+        .Button { button, down } => {
+            assert button == 1
+            assert down
+        }
+        _ => assert false,
+    }
+    match input_back.events[2] {
+        .Scroll { dy } => assert dy == -3,
+        _ => assert false,
+    }
+    match input_back.events[3] {
+        .Key { keysym, down } => {
+            assert keysym == 65293
+            assert !down
+        }
+        _ => assert false,
+    }
+    match input_back.events[4] {
+        .Text { text } => assert text == "hi",
+        _ => assert false,
+    }
+
+    let resize = vessel.wire.from_json<vessel.wire.Resize>(vessel.wire.json_bytes(vessel.wire.Resize { session: 3, width: 1024, height: 768 }).view_of())?
+    assert resize.width == 1024
+    let stop = vessel.wire.from_json<vessel.wire.StopApp>(vessel.wire.json_bytes(vessel.wire.StopApp { session: 3 }).view_of())?
+    assert stop.session == 3
+    let ping = vessel.wire.from_json<vessel.wire.Ping>(vessel.wire.json_bytes(vessel.wire.Ping { nonce: 77 }).view_of())?
+    assert ping.nonce == 77
+    let ready = vessel.wire.from_json<vessel.wire.Ready>(vessel.wire.json_bytes(vessel.wire.Ready { agent: "0.1.0", os: "debian-12" }).view_of())?
+    assert ready.proto == 1
+    assert ready.agent == "0.1.0"
+    let started = vessel.wire.from_json<vessel.wire.AppStarted>(vessel.wire.json_bytes(vessel.wire.AppStarted { session: 3, pid: 42, width: 800, height: 600, title: "XTerm" }).view_of())?
+    assert started.pid == 42
+    let exited = vessel.wire.from_json<vessel.wire.AppExited>(vessel.wire.json_bytes(vessel.wire.AppExited { session: 3, code: 1 }).view_of())?
+    assert exited.code == 1
+    let err = vessel.wire.from_json<vessel.wire.ErrorMsg>(vessel.wire.json_bytes(vessel.wire.ErrorMsg { message: "boom" }).view_of())?
+    assert err.message == "boom"
+    assert err.session == 0
+    let pong = vessel.wire.from_json<vessel.wire.Pong>(vessel.wire.json_bytes(vessel.wire.Pong { nonce: 77 }).view_of())?
+    assert pong.nonce == 77
+    let progress = vessel.wire.from_json<vessel.wire.InstallProgress>(vessel.wire.json_bytes(vessel.wire.InstallProgress { software: "gimp", line: "Reading lists" }).view_of())?
+    assert progress.line == "Reading lists"
+    let installed = vessel.wire.from_json<vessel.wire.Installed>(vessel.wire.json_bytes(vessel.wire.Installed { software: "gimp", ok: true }).view_of())?
+    assert installed.ok
+    assert installed.message == ""
+    let install = vessel.wire.from_json<vessel.wire.InstallApp>(vessel.wire.json_bytes(vessel.wire.InstallApp {
+        software: "notepadpp"
+        runtime: 4
+        packages: ["wine"]
+        fetch: [vessel.wire.InstallFetch { url: "https://example.test/x.exe", file: "/root/x.exe" }]
+        install: ["wine /root/x.exe /S"]
+    }).view_of())?
+    assert install.software == "notepadpp"
+    assert install.runtime == 4
+    assert install.fetch[0].file == "/root/x.exe"
+}
+
+test "from_json reports malformed payloads" {
+    let bad_utf8: [u8; 2] = [255, 254]
+    assert vessel.wire.from_json<vessel.wire.Hello>(bad_utf8) is .Err(.Malformed { .. })
+    let not_json = std.bytes.of_str("{oops")
+    assert vessel.wire.from_json<vessel.wire.Hello>(not_json.view_of()) is .Err(.Malformed { .. })
+    let wrong_shape = std.bytes.of_str("{\"proto\":\"one\"}")
+    assert vessel.wire.from_json<vessel.wire.Hello>(wrong_shape.view_of()) is .Err(.Malformed { .. })
+}
+
+test "frame packets encode decode and validate bounds" {
+    let pixels = Vec.filled<u8>(4 * 2 * 2, 170)
+    let p = vessel.wire.FramePacket { width: 4, height: 2, x: 0, y: 0, w: 2, h: 2, pixels }
+    let bytes = vessel.wire.encode_frame_packet(p)?
+    assert bytes.len() == 28 + 16
+    assert vessel.wire.read_u32_le(bytes.view_of(), 0) == 4
+    assert vessel.wire.read_u32_le(bytes.view_of(), 16) == 2
+    assert bytes[24] == 0
+    assert bytes[25] == 0
+    let back = vessel.wire.decode_frame_packet(bytes.view_of())?
+    assert back.width == 4
+    assert back.height == 2
+    assert back.x == 0
+    assert back.w == 2
+    assert back.h == 2
+    assert back.pixels.len() == 16
+    assert back.pixels[0] == 170
+
+    let short = bytes.slice(0, 20)
+    match vessel.wire.decode_frame_packet(short.view_of()) {
+        .Err(.Truncated) => ()
+        _ => assert false
+    }
+
+    let wrong_len = bytes.slice(0, bytes.len() - 4)
+    match vessel.wire.decode_frame_packet(wrong_len.view_of()) {
+        .Err(.Malformed { .. }) => ()
+        _ => assert false
+    }
+
+    let bad_bounds = vessel.wire.FramePacket { width: 4, height: 2, x: 3, y: 0, w: 2, h: 2, pixels: Vec.filled<u8>(16, 0) }
+    match vessel.wire.encode_frame_packet(bad_bounds) {
+        .Err(.Malformed { .. }) => ()
+        _ => assert false
+    }
+
+    let zero = vessel.wire.FramePacket { width: 4, height: 2, x: 0, y: 0, w: 0, h: 2, pixels: Vec.new() }
+    assert vessel.wire.encode_frame_packet(zero).is_err()
+}

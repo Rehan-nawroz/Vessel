@@ -1,0 +1,209 @@
+namespace vessel.wire
+
+/// Vessel Display Protocol version carried in every frame header.
+pub const PROTO: u32 = 1
+
+pub const MAGIC0: u8 = 86
+pub const MAGIC1: u8 = 83
+pub const HEADER_LEN: u64 = 16
+pub const MAX_PAYLOAD: u32 = 16 * 1024 * 1024
+
+/// Message kinds. Host-to-guest kinds are 0x01-0x1F; guest-to-host kinds are 0x20-0x3F.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Hello,
+    StartApp,
+    Input,
+    Resize,
+    StopApp,
+    Shutdown,
+    Ping,
+    InstallApp,
+    Ready,
+    AppStarted,
+    Frame,
+    AppExited,
+    Error,
+    Pong,
+    InstallProgress,
+    Installed,
+}
+
+pub fn Kind.code(k: Kind) -> u8 {
+    match k {
+        .Hello => 1,
+        .StartApp => 2,
+        .Input => 3,
+        .Resize => 4,
+        .StopApp => 5,
+        .Shutdown => 6,
+        .Ping => 7,
+        .InstallApp => 8,
+        .Ready => 32,
+        .AppStarted => 33,
+        .Frame => 34,
+        .AppExited => 35,
+        .Error => 36,
+        .Pong => 37,
+        .InstallProgress => 38,
+        .Installed => 39,
+    }
+}
+
+pub fn Kind.from_code(code: u8) -> Option<Kind> {
+    match code {
+        1 => .Some(.Hello),
+        2 => .Some(.StartApp),
+        3 => .Some(.Input),
+        4 => .Some(.Resize),
+        5 => .Some(.StopApp),
+        6 => .Some(.Shutdown),
+        7 => .Some(.Ping),
+        8 => .Some(.InstallApp),
+        32 => .Some(.Ready),
+        33 => .Some(.AppStarted),
+        34 => .Some(.Frame),
+        35 => .Some(.AppExited),
+        36 => .Some(.Error),
+        37 => .Some(.Pong),
+        38 => .Some(.InstallProgress),
+        39 => .Some(.Installed),
+        _ => .None,
+    }
+}
+
+pub fn Kind.is_host_to_guest(k: Kind) -> bool {
+    Kind.code(k) < 32
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    BadMagic { b0: u8, b1: u8 },
+    BadVersion { version: u8 },
+    UnknownKind { code: u8 },
+    TooLarge { len: u32 },
+    Truncated,
+    Malformed { at: u64 },
+}
+
+pub fn WireError.message(e: WireError) -> str {
+    match e {
+        .BadMagic { b0, b1 } => "bad frame magic ($b0, $b1)",
+        .BadVersion { version } => "unsupported protocol version $version",
+        .UnknownKind { code } => "unknown message kind $code",
+        .TooLarge { len } => "payload of $len bytes exceeds the $MAX_PAYLOAD limit",
+        .Truncated => "truncated frame",
+        .Malformed { at } => "malformed payload at byte $at",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub kind: Kind,
+    pub seq: u32,
+    pub session: u32,
+    pub payload: Vec<u8>,
+}
+
+pub fn read_u32_le(b: [u8], at: u64) -> u32 {
+    let b0 = b[at].to_u32()
+    let b1 = b[at + 1].to_u32()
+    let b2 = b[at + 2].to_u32()
+    let b3 = b[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn put_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+/// Encodes one frame into `magic 'V' 'S' | version | kind | seq | session | len | payload`.
+pub fn encode(f: Frame) -> Vec<u8> {
+    let len = f.payload.len()
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + len)
+    out.push_byte(MAGIC0)
+    out.push_byte(MAGIC1)
+    out.push_byte(PROTO.to_u8())
+    out.push_byte(Kind.code(f.kind))
+    out.push_u32_le(f.seq)
+    out.push_u32_le(f.session)
+    out.push_u32_le(len.to_u32())
+    out.push_bytes(f.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one complete frame from the front of `buf`. Returns `Truncated` when `buf`
+/// holds only part of a frame; never reads past `buf.len()`.
+pub fn decode(buf: [u8]) -> Result<Frame, WireError> {
+    if buf.len() < HEADER_LEN { return .Err(.Truncated) }
+    if buf[0] != MAGIC0 || buf[1] != MAGIC1 { return .Err(.BadMagic { b0: buf[0], b1: buf[1] }) }
+    let version = buf[2]
+    if version.to_u32() != PROTO { return .Err(.BadVersion { version }) }
+    let code = buf[3]
+    let kind = match Kind.from_code(code) {
+        .Some(k) => k,
+        .None => return .Err(.UnknownKind { code }),
+    }
+    let seq = read_u32_le(buf, 4)
+    let session = read_u32_le(buf, 8)
+    let len = read_u32_le(buf, 12)
+    if len > MAX_PAYLOAD { return .Err(.TooLarge { len }) }
+    let total = HEADER_LEN + len.to_u64()
+    if buf.len() < total { return .Err(.Truncated) }
+    let payload = buf[HEADER_LEN..total].to_vec()
+    .Ok(Frame { kind, seq, session, payload })
+}
+
+/// Streaming frame reader: feed arbitrary chunks, pull complete frames.
+pub struct Reader {
+    buf: Vec<u8>,
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { buf: Vec.new() }
+}
+
+pub fn Reader.buffered(r: Reader) -> u64 {
+    r.buf.len()
+}
+
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    if chunk.len() == 0 { return }
+    r.buf.push_bytes(chunk)
+}
+
+/// Pops the next complete frame, or `.None` when more bytes are needed. On a protocol
+/// error the offending bytes stay in the buffer; the caller should drop the connection.
+pub fn Reader.next(mut r: Reader) -> Result<Option<Frame>, WireError> {
+    if r.buf.len() < HEADER_LEN { return .Ok(.None) }
+    if r.buf[0] != MAGIC0 || r.buf[1] != MAGIC1 {
+        return .Err(.BadMagic { b0: r.buf[0], b1: r.buf[1] })
+    }
+    let version = r.buf[2]
+    if version.to_u32() != PROTO { return .Err(.BadVersion { version }) }
+    let code = r.buf[3]
+    if Kind.from_code(code) is .None { return .Err(.UnknownKind { code }) }
+    let len = read_u32_le(r.buf.view_of(), 12)
+    if len > MAX_PAYLOAD { return .Err(.TooLarge { len }) }
+    let total = HEADER_LEN + len.to_u64()
+    if r.buf.len() < total { return .Ok(.None) }
+    let frame = decode(r.buf.view_of())?
+    let rest = r.buf.slice(total, r.buf.len())
+    r.buf = rest
+    .Ok(.Some(frame))
+}
+
+/// JSON payload helpers shared by host and agent.
+pub fn json_bytes<T: std.Json>(msg: T) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(msg))
+}
+
+pub fn from_json<T: std.Json>(payload: [u8]) -> Result<T, WireError> {
+    let text = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { at } => return .Err(.Malformed { at }),
+    }
+    let msg = std.json.decode<T>(text) catch {
+        b => return .Err(.Malformed { at: std.json.Bad.offset(b) }),
+    }
+    .Ok(msg)
+}

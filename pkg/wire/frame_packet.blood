@@ -1,0 +1,77 @@
+namespace vessel.wire
+
+/// `Frame` payload encoding: 28-byte header followed by pixel data.
+pub const FRAME_HEADER_LEN: u64 = 28
+pub const FORMAT_BGRA8888: u8 = 0
+pub const ENCODING_RAW: u8 = 0
+
+/// A dirty rectangle of the session's virtual display. `width`/`height` are the full
+/// display size; `x`/`y`/`w`/`h` select the pixels carried in `pixels` (row-major BGRA,
+/// 4 bytes per pixel, no padding).
+@derive(Eq, Show)
+pub struct FramePacket {
+    pub width: u32
+    pub height: u32
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub format: u8 = FORMAT_BGRA8888
+    pub encoding: u8 = ENCODING_RAW
+    pub pixels: Vec<u8>
+}
+
+pub fn FramePacket.expected_pixels(p: FramePacket) -> u64 {
+    p.w.to_u64() * p.h.to_u64() * 4
+}
+
+pub fn validate_frame_packet(p: FramePacket) -> Result<(), WireError> {
+    if p.width == 0 || p.height == 0 { return .Err(.Malformed { at: 0 }) }
+    if p.w == 0 || p.h == 0 { return .Err(.Malformed { at: 16 }) }
+    if p.x > p.width || p.y > p.height { return .Err(.Malformed { at: 8 }) }
+    if p.x.to_u64() + p.w.to_u64() > p.width.to_u64() { return .Err(.Malformed { at: 16 }) }
+    if p.y.to_u64() + p.h.to_u64() > p.height.to_u64() { return .Err(.Malformed { at: 20 }) }
+    if p.format != FORMAT_BGRA8888 { return .Err(.Malformed { at: 24 }) }
+    if p.encoding != ENCODING_RAW { return .Err(.Malformed { at: 25 }) }
+    if p.pixels.len() != p.expected_pixels() { return .Err(.Malformed { at: 28 }) }
+    .Ok(())
+}
+
+pub fn encode_frame_packet(p: FramePacket) -> Result<Vec<u8>, WireError> {
+    validate_frame_packet(p)?
+    let total = FRAME_HEADER_LEN + p.pixels.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(p.width)
+    out.push_u32_le(p.height)
+    out.push_u32_le(p.x)
+    out.push_u32_le(p.y)
+    out.push_u32_le(p.w)
+    out.push_u32_le(p.h)
+    out.push_byte(p.format)
+    out.push_byte(p.encoding)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_bytes(p.pixels.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn decode_frame_packet(bytes: [u8]) -> Result<FramePacket, WireError> {
+    if bytes.len() < FRAME_HEADER_LEN { return .Err(.Truncated) }
+    let width = read_u32_le(bytes, 0)
+    let height = read_u32_le(bytes, 4)
+    let x = read_u32_le(bytes, 8)
+    let y = read_u32_le(bytes, 12)
+    let w = read_u32_le(bytes, 16)
+    let h = read_u32_le(bytes, 20)
+    let format = bytes[24]
+    let encoding = bytes[25]
+    let pixels_len = bytes.len() - FRAME_HEADER_LEN
+    let expected = w.to_u64() * h.to_u64() * 4
+    if encoding == ENCODING_RAW && pixels_len != expected {
+        return .Err(.Malformed { at: 28 })
+    }
+    let pixels = bytes[FRAME_HEADER_LEN..bytes.len()].to_vec()
+    let p = FramePacket { width, height, x, y, w, h, format, encoding, pixels }
+    validate_frame_packet(p)?
+    .Ok(p)
+}

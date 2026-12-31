@@ -1,0 +1,120 @@
+namespace vessel.wire
+
+/// Control messages. Each struct is the JSON payload of one frame kind. Host-to-guest
+/// messages are listed first, then guest-to-host. `Frame` carries a binary `FramePacket`
+/// instead of JSON.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Hello {
+    pub proto: u32 = PROTO,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EnvPair {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StartApp {
+    pub session: u32
+    pub argv: Vec<str>
+    pub env: Vec<EnvPair> = []
+    pub width: u32 = 1024
+    pub height: u32 = 720
+    pub title: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub enum InputEvent {
+    PointerMove { x: i32, y: i32 },
+    Button { button: u8, down: bool },
+    Scroll { dy: i32 },
+    Key { keysym: u32, down: bool },
+    Text { text: str },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Input {
+    pub session: u32
+    pub events: Vec<InputEvent>
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Resize {
+    pub session: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct StopApp {
+    pub session: u32
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Ping {
+    pub nonce: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Ready {
+    pub proto: u32 = PROTO
+    pub agent: str
+    pub os: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AppStarted {
+    pub session: u32
+    pub pid: u32
+    pub width: u32
+    pub height: u32
+    pub title: str
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct AppExited {
+    pub session: u32
+    pub code: i32
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorMsg {
+    pub session: u32 = 0
+    pub message: str
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Pong {
+    pub nonce: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstallProgress {
+    pub software: str
+    pub line: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Installed {
+    pub software: str
+    pub ok: bool
+    pub message: str = ""
+}
+
+/// Installs software inside the guest by running a recipe's fetch/package/install steps.
+@derive(std.Json, Eq, Show)
+pub struct InstallApp {
+    pub software: str
+    pub runtime: u8
+    pub packages: Vec<str> = []
+    pub fetch: Vec<InstallFetch> = []
+    pub install: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InstallFetch {
+    pub url: str
+    pub file: str
+    pub executable: bool = false
+}
