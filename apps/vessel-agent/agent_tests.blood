@@ -170,6 +170,17 @@ test "install_commands plan per runtime" {
     assert appimage.len() == 2
     assert appimage[1].contains("apt-get install")
 
+    let wine_only = vessel_agent.install_commands(4, [], [])
+    assert wine_only.len() == 2
+    assert wine_only[1].contains("wine")
+    let appimage_only = vessel_agent.install_commands(3, [], [])
+    assert appimage_only.len() == 2
+    assert appimage_only[1].contains("libfuse2")
+    let binary = vessel_agent.install_commands(5, [], ["/root/tool --install"])
+    assert binary.len() == 3
+    assert binary[1].contains("curl")
+    assert binary[2] == "/root/tool --install"
+
     assert vessel_agent.runtime_name(0) == "apt"
     assert vessel_agent.runtime_name(4) == "wine"
     assert vessel_agent.runtime_name(6) == "custom"
@@ -218,5 +229,28 @@ test "x11 capture and input against a live display" {
         display.scroll(-1)
         display.flush()
         display.close()
+    }
+}
+
+test "find_port prefers the configured path and falls back to a vport node" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dev/virtio-ports")?
+        std.sys.write_text("/dev/virtio-ports/vessel.ctl", "")?
+        let configured = vessel_agent.find_port("/dev/virtio-ports/vessel.ctl")
+        assert configured is .Some("/dev/virtio-ports/vessel.ctl")
+        let missing = vessel_agent.find_port("/dev/virtio-ports/other")
+        assert missing is .None
+        std.sys.write_text("/dev/vport0p1", "")?
+        let fallback = vessel_agent.find_port("/dev/virtio-ports/other")
+        assert fallback is .Some("/dev/vport0p1")
+    }
+}
+
+test "find_port discovers a bare vport node when no symlink exists" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dev")?
+        std.sys.write_text("/dev/vport0p1", "")?
+        let found = vessel_agent.find_port("/dev/virtio-ports/vessel.ctl")
+        assert found is .Some("/dev/vport0p1")
     }
 }
