@@ -1,0 +1,197 @@
+namespace vessel.viewer
+
+priv fn bytes_of(xs: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < xs.len() {
+        std.bytes.Bytes.push_byte(mut b, xs[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "frame buffer applies tiles and writes RGBA" {
+    let fb = FrameBuffer.new(4u32, 4u32)
+    let p = vessel.wire.FramePacket {
+        width: 4u32,
+        height: 4u32,
+        x: 1u32,
+        y: 1u32,
+        w: 2u32,
+        h: 2u32,
+        pixels: bytes_of([10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8, 100u8, 110u8, 120u8, 130u8, 140u8, 150u8, 160u8]),
+    }
+    assert FrameBuffer.apply(mut fb, p)
+    assert fb.dirty
+    let src = std.bytes.Bytes.view_of(fb.pixels)
+    assert src[0u64] == 0u8
+    assert src[20u64] == 10u8
+    assert src[21u64] == 20u8
+    assert src[22u64] == 30u8
+    assert src[40u64] == 130u8
+    assert src[42u64] == 150u8
+    let out = std.bytes.Bytes.zeroed(64u64)
+    FrameBuffer.write_rgba(fb, mut out)
+    let rgba = std.bytes.Bytes.view_of(out)
+    assert rgba[20u64] == 30u8
+    assert rgba[21u64] == 20u8
+    assert rgba[22u64] == 10u8
+    assert rgba[23u64] == 255u8
+}
+
+test "frame buffer resizes when the guest display changes" {
+    let fb = FrameBuffer.new(4u32, 4u32)
+    let p = vessel.wire.FramePacket { width: 8u32, height: 6u32, x: 0u32, y: 0u32, w: 1u32, h: 1u32, pixels: bytes_of([1u8, 2u8, 3u8, 4u8]) }
+    assert FrameBuffer.apply(mut fb, p)
+    assert fb.width == 8u32
+    assert fb.height == 6u32
+    assert std.bytes.Bytes.len(fb.pixels) == 192u64
+    let bad = vessel.wire.FramePacket { width: 8u32, height: 6u32, x: 0u32, y: 0u32, w: 2u32, h: 1u32, pixels: bytes_of([1u8, 2u8, 3u8, 4u8]) }
+    assert !FrameBuffer.apply(mut fb, bad)
+}
+
+test "viewport fits and letterboxes with integer scale" {
+    let vp = fit_viewport(640u32, 480u32, 1000.0, 700.0)
+    assert vp.scale == 1u32
+    assert vp.disp_w == 640.0
+    assert vp.disp_h == 480.0
+    let vp2 = fit_viewport(640u32, 480u32, 1280.0, 1000.0)
+    assert vp2.scale == 2u32
+    assert vp2.disp_w == 1280.0
+    assert vp2.disp_h == 960.0
+    let vp3 = fit_viewport(640u32, 480u32, 320.0, 240.0)
+    assert vp3.scale == 1u32
+    let (x, y) = guest_point(vp2, 640.0, 480.0)
+    assert x == 320
+    assert y == 240
+    let (cx, cy) = guest_point(vp2, -10.0, 5000.0)
+    assert cx == 0
+    assert cy == 479
+    let empty = fit_viewport(0u32, 0u32, 800.0, 600.0)
+    assert empty.guest_w == 0u32
+}
+
+test "keysym and text stroke mapping" {
+    assert key_sym(ui.KeyIn.Enter) == 0xff0du32
+    assert key_sym(ui.KeyIn.Escape) == 0xff1bu32
+    assert key_sym(ui.KeyIn.Left) == 0xff51u32
+    assert key_sym(ui.KeyIn.F { n: 5u8 }) == 0xffc2u32
+    assert key_sym(ui.KeyIn.Char { ch: 99u32 }) == 99u32
+    assert button_code(ui.Button.Left) == 1u8
+    assert button_code(ui.Button.Middle) == 2u8
+    assert button_code(ui.Button.Right) == 3u8
+    let upper = text_stroke(65u8)
+    assert upper.sym == 97u32
+    assert upper.shift
+    let bang = text_stroke(33u8)
+    assert bang.sym == 49u32
+    assert bang.shift
+    let plain = text_stroke(97u8)
+    assert plain.sym == 97u32
+    assert !plain.shift
+    assert text_stroke(1u8).sym == 0u32
+    let evs = text_events("Hi!")
+    assert evs.len() == 10u64
+    match evs[0] {
+        .Key { keysym, down } => {
+            assert keysym == SYM_SHIFT_L
+            assert down
+        },
+        _ => assert false,
+    }
+    let mods = mod_keysyms(MOD_CTRL | MOD_SHIFT)
+    assert mods.len() == 2u64
+    assert mods[0] == SYM_CTRL_L
+    assert mods[1] == SYM_SHIFT_L
+}
+
+test "text packing round trips and input events map to messages" {
+    match pack_text("Hello, World!") {
+        .Text { len, w0, w1, w2, w3 } => {
+            assert len == 13u32
+            assert unpack_text(len, w0, w1, w2, w3) == "Hello, World!"
+        },
+        _ => assert false,
+    }
+    let down = ui.InputEvent {
+        kind: ui.InputKind.Down { button: ui.Button.Left, clicks: 1u32 },
+        x: 12.0,
+        y: 34.0,
+        rect: ui.Rect.zero(),
+        mods: ui.Mods {},
+        time_ns: 0u64,
+    }
+    match input_reply(move down) {
+        .Send(m) => match m {
+            .Down { button, x, y } => {
+                assert button == 1u8
+                assert x == 12.0
+                assert y == 34.0
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let key_ev = ui.InputEvent {
+        kind: ui.InputKind.Key { key: ui.KeyIn.Enter, repeat: false },
+        x: 0.0,
+        y: 0.0,
+        rect: ui.Rect.zero(),
+        mods: ui.Mods {},
+        time_ns: 0u64,
+    }
+    match input_reply(move key_ev) {
+        .Send(m) => match m {
+            .Key { sym, down, mods } => {
+                assert sym == 0xff0du32
+                assert down
+                assert mods == 0u32
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let wheel = ui.InputEvent {
+        kind: ui.InputKind.Wheel { dx: 0.0, dy: 3.0, precise: false },
+        x: 0.0,
+        y: 0.0,
+        rect: ui.Rect.zero(),
+        mods: ui.Mods {},
+        time_ns: 0u64,
+    }
+    match input_reply(move wheel) {
+        .Send(m) => match m {
+            .Wheel { dy } => assert dy == 3.0,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "viewer messages queue guest input events" {
+    {
+        let st = ViewerState.new(ViewerConfig {})
+        st.vp = fit_viewport(640u32, 480u32, 800.0, 600.0)
+        let w = ui.Scene.open<ViewerMsg>(64u64, 800.0, 600.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_outline_with(st, mut shell, ui.OutlineText {}, draw_viewer)
+        assert w.node_count() > 0u64
+        ui.dispatch_with(mut w, mut st, ViewerMsg.Down { button: 1u8, x: 100.0, y: 50.0 }, draw_viewer, on_viewer)
+        assert st.pending.len() == 2u64
+        ui.dispatch_with(mut w, mut st, ViewerMsg.Up { button: 1u8 }, draw_viewer, on_viewer)
+        assert st.pending.len() == 3u64
+        ui.dispatch_with(mut w, mut st, pack_text("a"), draw_viewer, on_viewer)
+        assert st.pending.len() == 5u64
+        ui.dispatch_with(mut w, mut st, ViewerMsg.Wheel { dy: 1.5 }, draw_viewer, on_viewer)
+        assert st.pending.len() == 6u64
+        match st.pending[5u64] {
+            .Scroll { dy } => assert dy == -1,
+            _ => assert false,
+        }
+        ui.dispatch_with(mut w, mut st, ViewerMsg.Key { sym: 99u32, down: true, mods: MOD_CTRL }, draw_viewer, on_viewer)
+        assert st.pending.len() == 8u64
+        ui.dispatch_with(mut w, mut st, ViewerMsg.Key { sym: 99u32, down: false, mods: MOD_CTRL }, draw_viewer, on_viewer)
+        assert st.pending.len() == 10u64
+        assert st.mods_down == 0u32
+    }
+}
