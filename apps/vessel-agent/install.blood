@@ -24,13 +24,34 @@ pub fn join_words(words: [str]) -> str {
     out
 }
 
-/// Builds the guest shell commands that install one recipe, in order: fetch files,
-/// install packages for the runtime, then the recipe's explicit install steps.
+fn has_word(words: [str], w: str) -> bool {
+    for x in words {
+        if x == w { return true }
+    }
+    false
+}
+
+/// Builds the guest shell commands that install one recipe, in order: install
+/// packages for the runtime, then the recipe's explicit install steps. Each runtime
+/// adds what it cannot run without (Wine needs `wine`, AppImage needs `libfuse2`).
 /// Pure so the command plan can be unit-tested on the host.
 pub fn install_commands(runtime: u8, packages: [str], install: [str]) -> Vec<str> {
     let cmds = Vec.new<str>()
-    let pkgs = join_words(packages)
-    if packages.len() > 0 {
+    let all = Vec.new<str>()
+    for p in packages {
+        all.push(p.clone())
+    }
+    if runtime == 4 && !has_word(all.view_of(), "wine") {
+        all.push("wine")
+    }
+    if runtime == 3 && !has_word(all.view_of(), "libfuse2") {
+        all.push("libfuse2")
+    }
+    if (runtime == 3 || runtime == 4 || runtime == 5) && !has_word(all.view_of(), "curl") {
+        all.push("curl")
+    }
+    let pkgs = join_words(all.view_of())
+    if all.len() > 0 {
         if runtime == 1 {
             cmds.push("apk add --no-cache $pkgs")
         } else if runtime == 2 {
