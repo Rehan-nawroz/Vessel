@@ -1,0 +1,75 @@
+namespace vessel_agent
+
+pub const TILE_SIZE: u32 = 32
+
+@derive(Copy, Eq, Show)
+pub struct TileRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Compares two frames of the same size and returns the dirty rectangles: horizontal
+/// runs of changed 32x32 tiles, one rect per run. Empty when the frames are identical.
+pub fn diff_tiles(prev: [u32], cur: [u32], width: u32, height: u32) -> Vec<TileRect> {
+    let out = Vec.new<TileRect>()
+    if prev.len() != cur.len() || width == 0 || height == 0 { return out }
+    let tiles_x = (width + TILE_SIZE - 1) / TILE_SIZE
+    let tiles_y = (height + TILE_SIZE - 1) / TILE_SIZE
+    for ty in 0..tiles_y.to_u64() {
+        let y0 = (ty * TILE_SIZE.to_u64()).to_u32()
+        let th = min_u32(TILE_SIZE, height - y0)
+        let run_start: u32 = 4294967295
+        for tx in 0..tiles_x.to_u64() {
+            let x0 = (tx * TILE_SIZE.to_u64()).to_u32()
+            let tw = min_u32(TILE_SIZE, width - x0)
+            if tile_differs(prev, cur, width.to_u64(), x0, y0, tw, th) {
+                if run_start == 4294967295 { run_start = x0 }
+            } else if run_start != 4294967295 {
+                out.push(TileRect { x: run_start, y: y0, w: x0 - run_start, h: th })
+                run_start = 4294967295
+            }
+        }
+        if run_start != 4294967295 {
+            out.push(TileRect { x: run_start, y: y0, w: width - run_start, h: th })
+        }
+    }
+    out
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn tile_differs(prev: [u32], cur: [u32], width: u64, x0: u32, y0: u32, w: u32, h: u32) -> bool {
+    for yy in 0..h.to_u64() {
+        let row = (y0.to_u64() + yy) * width
+        for xx in 0..w.to_u64() {
+            let idx = row + x0.to_u64() + xx
+            if prev[idx] != cur[idx] { return true }
+        }
+    }
+    false
+}
+
+/// Copies a rectangle of a frame into BGRA bytes (row-major, no padding).
+pub fn extract_rect(pixels: [u32], width: u32, rect: TileRect) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rect.w.to_u64() * rect.h.to_u64() * 4)
+    for yy in 0..rect.h.to_u64() {
+        let row = (rect.y.to_u64() + yy) * width.to_u64()
+        for xx in 0..rect.w.to_u64() {
+            let px = pixels[row + rect.x.to_u64() + xx]
+            out.push((px & 255).to_u8())
+            out.push(((px >> 8) & 255).to_u8())
+            out.push(((px >> 16) & 255).to_u8())
+            out.push(((px >> 24) & 255).to_u8())
+        }
+    }
+    out
+}
+
+/// Full-display rectangle for the first frame and periodic keyframes.
+pub fn full_rect(width: u32, height: u32) -> TileRect {
+    TileRect { x: 0, y: 0, w: width, h: height }
+}

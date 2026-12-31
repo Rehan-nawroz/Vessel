@@ -1,0 +1,297 @@
+namespace vessel.tests
+
+test "parse handles help version and unknown commands" {
+    match vessel.parse([]) {
+        .Ok(.Help) => ()
+        _ => assert false
+    }
+    match vessel.parse(["help"]) {
+        .Ok(.Help) => ()
+        _ => assert false
+    }
+    match vessel.parse(["--version"]) {
+        .Ok(.Version) => ()
+        _ => assert false
+    }
+    let bad = vessel.parse(["frobnicate"])
+    assert bad.is_err()
+    match bad {
+        .Err(.Usage { .. }) => ()
+        _ => assert false
+    }
+    let extra = vessel.parse(["list", "extra"])
+    assert extra.is_err()
+}
+
+test "parse init reads options and rejects bad values" {
+    match vessel.parse(["init", "demo", "--cpus", "4", "--memory", "2048", "--disk", "12", "--profile", "windows-min"]) {
+        .Ok(.Init { name, profile, cpus, memory_mb, disk_gb }) => {
+            assert name == "demo"
+            assert profile == .WindowsMin
+            assert cpus == 4
+            assert memory_mb == 2048
+            assert disk_gb == 12
+        }
+        _ => assert false
+    }
+    match vessel.parse(["init", "plain"]) {
+        .Ok(.Init { name, profile, cpus, memory_mb, disk_gb }) => {
+            assert name == "plain"
+            assert profile == .LinuxMin
+            assert cpus == 2
+            assert memory_mb == 1024
+            assert disk_gb == 8
+        }
+        _ => assert false
+    }
+    let no_name = vessel.parse(["init", "--cpus", "2"])
+    assert no_name.is_err()
+    let bad_cpus = vessel.parse(["init", "demo", "--cpus", "many"])
+    assert bad_cpus.is_err()
+    let zero_cpus = vessel.parse(["init", "demo", "--cpus", "0"])
+    assert zero_cpus.is_err()
+    let bad_profile = vessel.parse(["init", "demo", "--profile", "plan9"])
+    assert bad_profile.is_err()
+    let unknown = vessel.parse(["init", "demo", "--turbo"])
+    assert unknown.is_err()
+    let missing_value = vessel.parse(["init", "demo", "--disk"])
+    assert missing_value.is_err()
+}
+
+test "parse add supports catalog apt exe appimage and recipe files" {
+    match vessel.parse(["add", "demo", "firefox"]) {
+        .Ok(.Add { box, source, as_name }) => {
+            assert box == "demo"
+            assert as_name == .None
+            match source {
+                .Catalog { id } => assert id == "firefox",
+                _ => assert false,
+            }
+        }
+        _ => assert false
+    }
+    match vessel.parse(["add", "demo", "--apt", "htop", "--as", "top"]) {
+        .Ok(.Add { box, source, as_name }) => {
+            assert box == "demo"
+            assert as_name == .Some("top")
+            match source {
+                .Apt { pkg } => assert pkg == "htop",
+                _ => assert false,
+            }
+        }
+        _ => assert false
+    }
+    match vessel.parse(["add", "demo", "--exe", "https://example.test/tool.exe"]) {
+        .Ok(.Add { source, .. }) => match source {
+            .Exe { url } => assert url == "https://example.test/tool.exe",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match vessel.parse(["add", "demo", "--appimage", "https://example.test/app.AppImage"]) {
+        .Ok(.Add { source, .. }) => match source {
+            .AppImage { url } => assert url == "https://example.test/app.AppImage",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    match vessel.parse(["add", "demo", "--recipe", "my.json"]) {
+        .Ok(.Add { source, .. }) => match source {
+            .RecipeFile { path } => assert path == "my.json",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let both = vessel.parse(["add", "demo", "firefox", "--apt", "htop"])
+    assert both.is_err()
+    let none = vessel.parse(["add", "demo"])
+    assert none.is_err()
+    let two_apt = vessel.parse(["add", "demo", "--apt", "a", "--apt", "b"])
+    assert two_apt.is_err()
+    let no_box = vessel.parse(["add", "--apt", "htop"])
+    assert no_box.is_err()
+}
+
+test "parse run stop status remove destroy" {
+    match vessel.parse(["run", "demo", "firefox", "--no-ui", "--keep", "--accel", "tcg"]) {
+        .Ok(.Run { box, software, no_ui, keep, accel }) => {
+            assert box == "demo"
+            assert software == "firefox"
+            assert no_ui
+            assert keep
+            assert accel == .Some("tcg")
+        }
+        _ => assert false
+    }
+    match vessel.parse(["run", "demo", "firefox"]) {
+        .Ok(.Run { no_ui, keep, accel, .. }) => {
+            assert !no_ui
+            assert !keep
+            assert accel == .None
+        }
+        _ => assert false
+    }
+    let bad_accel = vessel.parse(["run", "demo", "firefox", "--accel", "quantum"])
+    assert bad_accel.is_err()
+    let missing_sw = vessel.parse(["run", "demo"])
+    assert missing_sw.is_err()
+    match vessel.parse(["stop", "demo"]) {
+        .Ok(.Stop { box }) => assert box == "demo",
+        _ => assert false,
+    }
+    match vessel.parse(["status", "demo"]) {
+        .Ok(.Status { box }) => assert box == "demo",
+        _ => assert false,
+    }
+    match vessel.parse(["remove", "demo", "firefox"]) {
+        .Ok(.Remove { box, software }) => {
+            assert box == "demo"
+            assert software == "firefox"
+        }
+        _ => assert false,
+    }
+    match vessel.parse(["destroy", "demo"]) {
+        .Ok(.Destroy { box, yes }) => {
+            assert box == "demo"
+            assert !yes
+        }
+        _ => assert false,
+    }
+    match vessel.parse(["destroy", "demo", "--yes"]) {
+        .Ok(.Destroy { yes, .. }) => assert yes,
+        _ => assert false,
+    }
+    match vessel.parse(["recipes", "browser"]) {
+        .Ok(.Recipes { query }) => assert query == .Some("browser"),
+        _ => assert false,
+    }
+    match vessel.parse(["recipes"]) {
+        .Ok(.Recipes { query }) => assert query == .None,
+        _ => assert false,
+    }
+}
+
+test "slug_from_url builds safe software names" {
+    assert vessel.slug_from_url("https://example.test/Foo-Bar_2.AppImage", "fallback")? == "foo-bar_2"
+    assert vessel.slug_from_url("https://example.test/download/tool.exe?x=1", "fallback")? == "tool"
+    assert vessel.slug_from_url("https://example.test/", "fallback")? == "fallback"
+    assert vessel.slug_from_url("not a url", "fallback")? == "not-a-url"
+    assert vessel.pad_right("ab", 5) == "ab   "
+    assert vessel.pad_right("abcdef", 3) == "abcdef"
+}
+
+test "resolve_recipe covers every source" {
+    provide { std.sys.MemFs } {
+        let xterm = vessel.resolve_recipe(.Catalog { id: "xterm" }, .None)?
+        assert xterm.id == "xterm"
+        assert xterm.runtime == .Apt
+
+        let apt = vessel.resolve_recipe(.Apt { pkg: "htop" }, .Some("top"))?
+        assert apt.id == "top"
+        assert apt.title == "top"
+        assert apt.packages[0] == "htop"
+
+        let exe = vessel.resolve_recipe(.Exe { url: "https://example.test/MyTool.exe" }, .None)?
+        assert exe.id == "mytool"
+        assert exe.runtime == .Wine
+        assert exe.fetch[0].file == "/root/mytool.exe"
+
+        let appimage = vessel.resolve_recipe(.AppImage { url: "https://example.test/App.AppImage" }, .None)?
+        assert appimage.id == "app"
+        assert appimage.runtime == .AppImage
+        assert appimage.fetch[0].executable
+
+        std.sys.Fs.make_dir_all("/recipes")?
+        std.sys.write_text("/recipes/custom.json", "{\"id\":\"custom\",\"title\":\"Custom\",\"runtime\":\"Custom\",\"run\":[\"custom\"]}")?
+        let custom = vessel.resolve_recipe(.RecipeFile { path: "/recipes/custom.json" }, .None)?
+        assert custom.id == "custom"
+        assert custom.runtime == .Custom
+
+        let bad_as = try vessel.resolve_recipe(.Apt { pkg: "htop" }, .Some("Bad Name"))
+        assert bad_as.is_err()
+
+        let missing = try vessel.resolve_recipe(.Catalog { id: "does-not-exist" }, .None)
+        assert missing.is_err()
+        match missing {
+            .Err(.NotFound { .. }) => ()
+            _ => assert false
+        }
+
+        let missing_file = try vessel.resolve_recipe(.RecipeFile { path: "/recipes/nope.json" }, .None)
+        assert missing_file.is_err()
+    }
+}
+
+test "cli flow init add info list remove destroy" {
+    let env = std.sys.EnvMap.from([("VESSEL_HOME", "/vh")])?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemProcess, std.sys.Net.Live } {
+        let home = "/vh"
+        assert vessel.dispatch(vessel.parse(["init", "demo", "--cpus", "4", "--memory", "2048", "--disk", "12"]), home) == 0
+        let created = std.sys.Stdio.Capture.stdout_text()?
+        assert created.contains("created box 'demo'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["add", "demo", "firefox"]), home) == 0
+        let added = std.sys.Stdio.Capture.stdout_text()?
+        assert added.contains("added 'firefox'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["add", "demo", "--apt", "htop", "--as", "top"]), home) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("added 'top'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["info", "demo"]), home) == 0
+        let info = std.sys.Stdio.Capture.stdout_text()?
+        assert info.contains("box demo")
+        assert info.contains("firefox")
+        assert info.contains("pending")
+        assert info.contains("top")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["list"]), home) == 0
+        let listed = std.sys.Stdio.Capture.stdout_text()?
+        assert listed.contains("demo")
+        assert listed.contains("linux-min")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["remove", "demo", "top"]), home) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("removed 'top'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["destroy", "demo"]), home) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--yes")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["destroy", "demo", "--yes"]), home) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("destroyed box 'demo'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["info", "demo"]), home) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not found")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert vessel.dispatch(vessel.parse(["recipes", "wine"]), home) == 0
+        let recipes = std.sys.Stdio.Capture.stdout_text()?
+        assert recipes.contains("notepadpp")
+        assert recipes.contains("7zip")
+        assert !recipes.contains("xterm")
+    }
+}
+
+test "cli reports duplicate software and unknown recipes" {
+    let env = std.sys.EnvMap.from([("VESSEL_HOME", "/vh")])?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemProcess, std.sys.Net.Live } {
+        let home = "/vh"
+        assert vessel.dispatch(vessel.parse(["init", "demo"]), home) == 0
+        assert vessel.dispatch(vessel.parse(["add", "demo", "xterm"]), home) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert vessel.dispatch(vessel.parse(["add", "demo", "xterm"]), home) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("already exists")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert vessel.dispatch(vessel.parse(["add", "demo", "nope"]), home) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("not found")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert vessel.dispatch(vessel.parse(["run", "demo", "xterm", "--no-ui"]), home) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("hypervisor")
+    }
+}

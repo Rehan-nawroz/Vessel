@@ -1,0 +1,59 @@
+namespace vessel_agent
+
+/// Maps the `vessel.core.Runtime` tag order carried by `InstallApp.runtime` to a name.
+/// 0 Apt, 1 Apk, 2 Flatpak, 3 AppImage, 4 Wine, 5 Binary, 6 Custom.
+pub fn runtime_name(runtime: u8) -> str {
+    match runtime {
+        0 => "apt",
+        1 => "apk",
+        2 => "flatpak",
+        3 => "appimage",
+        4 => "wine",
+        5 => "binary",
+        6 => "custom",
+        _ => "unknown",
+    }
+}
+
+pub fn join_words(words: [str]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(words[i])
+    }
+    out
+}
+
+/// Builds the guest shell commands that install one recipe, in order: fetch files,
+/// install packages for the runtime, then the recipe's explicit install steps.
+/// Pure so the command plan can be unit-tested on the host.
+pub fn install_commands(runtime: u8, packages: [str], install: [str]) -> Vec<str> {
+    let cmds = Vec.new<str>()
+    let pkgs = join_words(packages)
+    if packages.len() > 0 {
+        if runtime == 1 {
+            cmds.push("apk add --no-cache $pkgs")
+        } else if runtime == 2 {
+            cmds.push("flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo")
+            cmds.push("flatpak install -y flathub $pkgs")
+        } else {
+            cmds.push("DEBIAN_FRONTEND=noninteractive apt-get update -qq")
+            cmds.push("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs")
+        }
+    }
+    for step in install {
+        cmds.push(step.clone())
+    }
+    cmds
+}
+
+/// Commands that download one fetched file into the guest and mark it executable when
+/// the recipe asks for it. Runs before the package install steps.
+pub fn fetch_commands(url: str, file: str, executable: bool) -> Vec<str> {
+    let cmds = Vec.new<str>()
+    cmds.push("curl -fsSL -o '$file' '$url'")
+    if executable {
+        cmds.push("chmod +x '$file'")
+    }
+    cmds
+}

@@ -1,0 +1,313 @@
+namespace vessel_agent
+
+pub const AGENT_VERSION: str = "0.1.0"
+pub const DEFAULT_PORT: str = "/dev/virtio-ports/vessel.ctl"
+pub const PORT_ENV: str = "VESSEL_AGENT_PORT"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, X11, LibcSys, std.mem.Arena } {
+        run_agent()
+    }
+}
+
+priv fn port_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var(PORT_ENV) ?? DEFAULT_PORT
+}
+
+pub fn os_name() -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/etc/os-release")
+    if text is .Some(t) {
+        for line in t.lines() {
+            if line.starts_with("PRETTY_NAME=") {
+                let raw = line[12..].trim()
+                if raw.len() >= 2 && raw.byte(0) == 34 && raw.byte(raw.len() - 1) == 34 {
+                    return raw[1..raw.len() - 1].clone()
+                }
+                return raw.clone()
+            }
+        }
+    }
+    "linux"
+}
+
+priv fn open_port(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    loop (waited: u64 = 0) {
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWrite)
+        match move opened {
+            .Some(fd) => return .Some(fd),
+            .None => {
+                if waited >= 60000 { return .None }
+                std.time.sleep(std.time.millis(100))
+                continue(waited + 100)
+            }
+        }
+    }
+}
+
+priv fn run_agent() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, X11, LibcSys, std.mem.Arena, std.Unsafe } {
+    let path = port_path()
+    let opened = open_port(path)
+    match opened {
+        .None => {
+            std.sys.Stdio.eprintln("vessel-agent: cannot open $path")
+            1
+        }
+        .Some(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            serve(fd)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReadStatus {
+    Ok,
+    Closed,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub enum Incoming {
+    Ping { nonce: u64 },
+    Hello { proto: u32 },
+    Shutdown,
+    StartApp { msg: vessel.wire.StartApp },
+    Input { msg: vessel.wire.Input },
+    Resize { msg: vessel.wire.Resize },
+    StopApp { session: u32 },
+    InstallApp { msg: vessel.wire.InstallApp },
+    Invalid { kind: vessel.wire.Kind, message: str },
+    Unknown { kind: vessel.wire.Kind },
+}
+
+/// Decodes one frame into the small set of host messages the agent understands.
+pub fn decode_incoming(frame: vessel.wire.Frame) -> Incoming {
+    match frame.kind {
+        .Hello => match vessel.wire.from_json<vessel.wire.Hello>(frame.payload.view_of()) {
+            .Ok(m) => .Hello { proto: m.proto },
+            .Err(e) => .Invalid { kind: .Hello, message: vessel.wire.WireError.message(e) },
+        },
+        .Ping => match vessel.wire.from_json<vessel.wire.Ping>(frame.payload.view_of()) {
+            .Ok(m) => .Ping { nonce: m.nonce },
+            .Err(e) => .Invalid { kind: .Ping, message: vessel.wire.WireError.message(e) },
+        },
+        .Shutdown => .Shutdown,
+        .StartApp => match vessel.wire.from_json<vessel.wire.StartApp>(frame.payload.view_of()) {
+            .Ok(m) => .StartApp { msg: m },
+            .Err(e) => .Invalid { kind: .StartApp, message: vessel.wire.WireError.message(e) },
+        },
+        .Input => match vessel.wire.from_json<vessel.wire.Input>(frame.payload.view_of()) {
+            .Ok(m) => .Input { msg: m },
+            .Err(e) => .Invalid { kind: .Input, message: vessel.wire.WireError.message(e) },
+        },
+        .Resize => match vessel.wire.from_json<vessel.wire.Resize>(frame.payload.view_of()) {
+            .Ok(m) => .Resize { msg: m },
+            .Err(e) => .Invalid { kind: .Resize, message: vessel.wire.WireError.message(e) },
+        },
+        .StopApp => match vessel.wire.from_json<vessel.wire.StopApp>(frame.payload.view_of()) {
+            .Ok(m) => .StopApp { session: m.session },
+            .Err(e) => .Invalid { kind: .StopApp, message: vessel.wire.WireError.message(e) },
+        },
+        .InstallApp => match vessel.wire.from_json<vessel.wire.InstallApp>(frame.payload.view_of()) {
+            .Ok(m) => .InstallApp { msg: m },
+            .Err(e) => .Invalid { kind: .InstallApp, message: vessel.wire.WireError.message(e) },
+        },
+        _ => .Unknown { kind: frame.kind },
+    }
+}
+
+priv fn drain_port(port: std.os.Fd, mut reader: vessel.wire.Reader) -> ReadStatus needs { std.sys.Fs } {
+    loop {
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_some(port, mut into) catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => return .Ok,
+                _ => return .Failed,
+            },
+        }
+        if n == 0 { return .Closed }
+        vessel.wire.Reader.push(mut reader, into.view_of())
+    }
+}
+
+/// Executes a recipe's fetch + package + install steps inside the guest and reports
+/// progress and the final result. Returns true when every step succeeded.
+pub fn run_install(port: std.os.Fd, mut seq: u32, msg: vessel.wire.InstallApp) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let software = msg.software.clone()
+    let mut_ok = true
+    let mut_last = ""
+    if !send_json(port, seq, .InstallProgress, 0, vessel.wire.InstallProgress { software: software.clone(), line: "runtime: ${runtime_name(msg.runtime)}" }) { return false }
+    seq += 1
+
+    let fetch_cmds = Vec.new<str>()
+    for f in msg.fetch {
+        for c in fetch_commands(f.url, f.file, f.executable) { fetch_cmds.push(c.clone()) }
+    }
+    for c in fetch_cmds {
+        if !mut_ok { break }
+        if !send_json(port, seq, .InstallProgress, 0, vessel.wire.InstallProgress { software: software.clone(), line: "running: $c" }) { break }
+        seq += 1
+        let cmd = std.sys.shell_command(c)
+        let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if output is .None { mut_ok = false; mut_last = "fetch failed: $c".clone() }
+    }
+    let cmds = install_commands(msg.runtime, msg.packages.view_of(), msg.install.view_of())
+    for c in cmds {
+        if !mut_ok { break }
+        if !send_json(port, seq, .InstallProgress, 0, vessel.wire.InstallProgress { software: software.clone(), line: "running: $c" }) { break }
+        seq += 1
+        let cmd = std.sys.shell_command(c)
+        let output: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        match output {
+            .Some(out) => {
+                for line in out.stdout.lines() {
+                    if line.len() > 0 {
+                        if !send_json(port, seq, .InstallProgress, 0, vessel.wire.InstallProgress { software: software.clone(), line: line.clone() }) { break }
+                        seq += 1
+                    }
+                }
+            }
+            .None => { mut_ok = false; mut_last = "command failed: $c".clone() },
+        }
+    }
+    let _ = send_json(port, seq, .Installed, 0, vessel.wire.Installed { software, ok: mut_ok, message: mut_last })
+    mut_ok
+}
+
+priv fn serve(port: std.os.Fd) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, X11, LibcSys, std.mem.Arena, std.Unsafe } {
+    let _ = LibcSys.fcntl(std.os.Fd.borrow(port).raw_fd(), F_SETFL, O_NONBLOCK)
+    let reader = vessel.wire.Reader.new()
+    let seq: u32 = 0
+    let ready = vessel.wire.Ready { proto: vessel.wire.PROTO, agent: AGENT_VERSION, os: os_name() }
+    if !send_json(port, seq, .Ready, 0, ready) { return 1 }
+    seq += 1
+    let sessions = Vec.new<Session>()
+    let running = true
+
+    while running {
+        let status = drain_port(port, mut reader)
+        if status != .Ok { break }
+
+        let frames_left = true
+        while frames_left {
+            let next = vessel.wire.Reader.next(mut reader)
+            match next {
+                .Err(e) => {
+                    let _ = send_json(port, seq, .Error, 0, vessel.wire.ErrorMsg { message: vessel.wire.WireError.message(e) })
+                    seq += 1
+                    running = false
+                    frames_left = false
+                }
+                .Ok(.None) => frames_left = false,
+                .Ok(.Some(frame)) => {
+                    match decode_incoming(frame) {
+                        .Ping { nonce } => {
+                            if !send_json(port, seq, .Pong, 0, vessel.wire.Pong { nonce }) { running = false }
+                            seq += 1
+                        }
+                        .Hello { proto } => {
+                            if proto != vessel.wire.PROTO {
+                                let _ = send_json(port, seq, .Error, 0, vessel.wire.ErrorMsg { message: "unsupported protocol $proto" })
+                                seq += 1
+                                running = false
+                            }
+                        }
+                        .Shutdown => {
+                            running = false
+                            frames_left = false
+                        }
+                        .StartApp { msg } => {
+                            let id = msg.session
+                            let title = msg.title.clone()
+                            let outcome = start_session(msg)
+                            match outcome {
+                                .Ok(session) => {
+                                    let started = vessel.wire.AppStarted { session: id, pid: session.app_pid, width: session.width, height: session.height, title }
+                                    sessions.push(move session)
+                                    if !send_json(port, seq, .AppStarted, id, started) { running = false }
+                                    seq += 1
+                                }
+                                .Err(message) => {
+                                    let _ = send_json(port, seq, .Error, id, vessel.wire.ErrorMsg { session: id, message: message.clone() })
+                                    seq += 1
+                                    let _ = send_json(port, seq, .AppExited, id, vessel.wire.AppExited { session: id, code: -1 })
+                                    seq += 1
+                                }
+                            }
+                        }
+                        .Input { msg } => {
+                            let id = msg.session
+                            let events = msg.events
+                            for s in mut sessions {
+                                if s.id == id { s.apply_input(events.view_of()) }
+                            }
+                        }
+                        .Resize { msg } => {
+                            let id = msg.session
+                            let w = msg.width
+                            let h = msg.height
+                            for s in mut sessions {
+                                if s.id == id { s.resize(w, h) }
+                            }
+                        }
+                        .StopApp { session: id } => {
+                            let old = move sessions
+                            sessions = Vec.new()
+                            for s in move old {
+                                if s.id == id {
+                                    let done_id = finish_session(move s)
+                                    let _ = send_json(port, seq, .AppExited, done_id, vessel.wire.AppExited { session: done_id, code: 0 })
+                                    seq += 1
+                                } else {
+                                    sessions.push(move s)
+                                }
+                            }
+                        }
+                        .InstallApp { msg } => {
+                            let _ = run_install(port, mut seq, msg)
+                        }
+                        .Invalid { kind, message } => {
+                            let _ = send_json(port, seq, .Error, 0, vessel.wire.ErrorMsg { message: "bad ${kind} payload: $message" })
+                            seq += 1
+                        }
+                        .Unknown { kind } => {
+                            let _ = send_json(port, seq, .Error, 0, vessel.wire.ErrorMsg { message: "unexpected message kind ${kind}" })
+                            seq += 1
+                        }
+                    }
+                }
+            }
+        }
+        if !running { break }
+
+        let now = std.time.wall_ns()
+        for s in mut sessions {
+            s.tick(port, mut seq, now)
+        }
+
+        let old = move sessions
+        sessions = Vec.new()
+        for s in move old {
+            match s.exited {
+                .Some(code) => {
+                    let id = finish_session(move s)
+                    if !send_json(port, seq, .AppExited, id, vessel.wire.AppExited { session: id, code }) { running = false }
+                    seq += 1
+                }
+                .None => sessions.push(move s),
+            }
+        }
+
+        if sessions.len() == 0 {
+            std.time.sleep(std.time.millis(30))
+        } else {
+            std.time.sleep(std.time.millis(16))
+        }
+    }
+
+    let old = move sessions
+    for s in move old {
+        let _ = finish_session(move s)
+    }
+    0
+}

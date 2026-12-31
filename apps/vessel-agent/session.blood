@@ -1,0 +1,231 @@
+namespace vessel_agent
+
+/// One running app: its private headless X server (`Xvfb :display`), the app process,
+/// the agent's X connection to that display, and the previous frame for dirty-tile diffs.
+pub struct Session {
+    pub id: u32
+    pub display: u32
+    pub width: u32
+    pub height: u32
+    pub title: str
+    pub app_pid: u32
+    pub xvfb: std.sys.IoChild
+    pub app: std.sys.IoChild
+    pub x: Option<XDisplay>
+    pub prev: Vec<u32>
+    pub sent_first: bool
+    pub last_keyframe_ns: i64
+    pub exited: Option<i32>
+}
+
+pub const KEYFRAME_INTERVAL_NS: i64 = 5000000000
+
+pub fn send_frame(port: std.os.Fd, seq: u32, kind: vessel.wire.Kind, session: u32, move payload: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let bytes = vessel.wire.encode(vessel.wire.Frame { kind, seq, session, payload })
+    let written: bool = try {
+        std.sys.Fs.write_all(port, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    written
+}
+
+pub fn send_json<T: std.Json>(port: std.os.Fd, seq: u32, kind: vessel.wire.Kind, session: u32, msg: T) -> bool needs { std.sys.Fs } {
+    send_frame(port, seq, kind, session, vessel.wire.json_bytes(msg))
+}
+
+pub fn send_frame_packet(port: std.os.Fd, seq: u32, session: u32, packet: vessel.wire.FramePacket) -> bool needs { std.sys.Fs } {
+    let encoded = vessel.wire.encode_frame_packet(packet)
+    match encoded {
+        .Ok(payload) => send_frame(port, seq, .Frame, session, move payload),
+        .Err(_) => false,
+    }
+}
+
+priv fn clamp_dim(value: u32, fallback: u32) -> u32 {
+    if value == 0 { return fallback }
+    if value < 64 { return 64 }
+    if value > 4096 { return 4096 }
+    value
+}
+
+priv fn next_display_number() -> u32 needs { std.sys.Fs } {
+    let n: u32 = 10
+    while n < 400 {
+        let path = "/tmp/.X11-unix/X$n"
+        let taken = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !taken { return n }
+        n += 1
+    }
+    n
+}
+
+priv fn wait_for_x_socket(display_num: u32, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = "/tmp/.X11-unix/X$display_num"
+    loop (waited: u64 = 0) {
+        let present = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if present { return true }
+        if waited >= timeout_ms { return false }
+        std.time.sleep(std.time.millis(25))
+        continue(waited + 25)
+    }
+}
+
+/// Spawns `Xvfb :N -screen 0 WxHx24 -nolisten tcp -ac`, waits for its socket, opens the
+/// agent's X connection, and spawns the app with `DISPLAY=:N`.
+pub fn start_session(msg: vessel.wire.StartApp) -> Result<Session, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, X11, std.mem.Arena, std.Unsafe } {
+    if msg.argv.len() == 0 { return .Err("start_app: empty argv") }
+    let width = clamp_dim(msg.width, 1024)
+    let height = clamp_dim(msg.height, 720)
+    let display_num = next_display_number()
+    let display_name = ":$display_num"
+
+    let xvfb_cmd = std.sys.command("Xvfb")
+    std.sys.arg(mut xvfb_cmd, display_name)
+    std.sys.arg(mut xvfb_cmd, "-screen")
+    std.sys.arg(mut xvfb_cmd, "0")
+    std.sys.arg(mut xvfb_cmd, "${width}x${height}x24")
+    std.sys.arg(mut xvfb_cmd, "-nolisten")
+    std.sys.arg(mut xvfb_cmd, "tcp")
+    std.sys.arg(mut xvfb_cmd, "-ac")
+    let xvfb_log = "/tmp/vessel-xvfb-$display_num.log"
+    let xvfb_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: xvfb_log.clone() }
+        stderr: .File { path: xvfb_log, append: true }
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let xvfb = std.sys.spawn_io(xvfb_cmd, xvfb_opts) catch {
+        e => return .Err("cannot start Xvfb: $e"),
+    }
+    if !wait_for_x_socket(display_num, 6000) {
+        xvfb.abort()
+        return .Err("Xvfb did not open display $display_name")
+    }
+    let x = open_display(display_name, width, height)
+    if x is .None {
+        xvfb.abort()
+        return .Err("cannot connect to X display $display_name")
+    }
+
+    let env_strings = Vec.new<str>()
+    let vars = std.sys.Env.vars()
+    for pair in vars {
+        if pair.0 != "DISPLAY" { env_strings.push("${pair.0}=${pair.1}") }
+    }
+    env_strings.push("DISPLAY=$display_name")
+    for e in msg.env {
+        env_strings.push("${e.key}=${e.value}")
+    }
+
+    let app_cmd = std.sys.command(msg.argv[0])
+    for i in 1..msg.argv.len() {
+        std.sys.arg(mut app_cmd, msg.argv[i])
+    }
+    app_cmd.env = .Some(env_strings)
+    let app_log = "/tmp/vessel-app-${msg.session}.log"
+    let app_opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .File { path: app_log.clone() }
+        stderr: .File { path: app_log, append: true }
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let app = std.sys.spawn_io(app_cmd, app_opts) catch {
+        e => {
+            if x is .Some(d) { d.close() }
+            xvfb.abort()
+            return .Err("cannot start '${msg.argv[0]}': $e")
+        },
+    }
+    let app_pid = app.pid()
+    .Ok(Session {
+        id: msg.session
+        display: display_num
+        width
+        height
+        title: msg.title.clone()
+        app_pid
+        xvfb
+        app
+        x
+        prev: Vec.new()
+        sent_first: false
+        last_keyframe_ns: 0
+        exited: .None
+    })
+}
+
+/// Kills the app and its Xvfb, closes the agent's X connection, returns the session id.
+pub fn finish_session(move s: Session) -> u32 needs { std.sys.Process, X11 } {
+    let Session { id, x, app, xvfb, .. } = move s
+    if x is .Some(display) { display.close() }
+    app.abort()
+    xvfb.abort()
+    id
+}
+
+/// One event-loop tick for a session: notice app exit, capture the screen, send a
+/// full frame first and then only dirty tiles, plus a keyframe every 5 seconds.
+pub fn Session.tick(mut s: Session, port: std.os.Fd, mut seq: u32, now: i64) needs { std.sys.Fs, X11, std.Unsafe } {
+    if s.exited is .Some(_) { return }
+    let waited = s.app.try_wait() catch { std.sys.IoError { .. } => .None }
+    if waited is .Some(exit) {
+        let code = match exit {
+            .Code { code } => code.to_i32(),
+            .Signal { number } => -(number.to_i32()),
+            .Unknown => -1,
+        }
+        s.exited = .Some(code)
+        return
+    }
+    if s.x is .Some(display) {
+        let cap = display.capture()
+        match cap {
+            .None => ()
+            .Some(img) => {
+                if !s.sent_first || now - s.last_keyframe_ns > KEYFRAME_INTERVAL_NS {
+                    let pixels = extract_rect(img.pixels.view_of(), img.width, full_rect(s.width, s.height))
+                    let packet = vessel.wire.FramePacket { width: s.width, height: s.height, x: 0, y: 0, w: s.width, h: s.height, pixels }
+                    if send_frame_packet(port, seq, s.id, packet) { seq += 1 }
+                    s.prev = move img.pixels
+                    s.sent_first = true
+                    s.last_keyframe_ns = now
+                } else {
+                    let rects = diff_tiles(s.prev.view_of(), img.pixels.view_of(), s.width, s.height)
+                    for r in rects {
+                        let pixels = extract_rect(img.pixels.view_of(), img.width, r)
+                        let packet = vessel.wire.FramePacket { width: s.width, height: s.height, x: r.x, y: r.y, w: r.w, h: r.h, pixels }
+                        if send_frame_packet(port, seq, s.id, packet) { seq += 1 }
+                    }
+                    s.prev = move img.pixels
+                }
+            }
+        }
+    }
+}
+
+pub fn Session.apply_input(mut s: Session, events: [vessel.wire.InputEvent]) needs { X11 } {
+    if s.x is .Some(display) {
+        for ev in events {
+            match ev {
+                .PointerMove { x, y } => display.pointer_move(x, y),
+                .Button { button, down } => display.button(button, down),
+                .Scroll { dy } => display.scroll(dy),
+                .Key { keysym, down } => display.key(keysym, down),
+                .Text { text } => display.text(text),
+            }
+        }
+        display.flush()
+    }
+}
+
+pub fn Session.resize(mut s: Session, width: u32, height: u32) needs { X11 } {
+    let w = clamp_dim(width, s.width)
+    let h = clamp_dim(height, s.height)
+    if s.x is .Some(display) { display.resize_root(w, h) }
+}

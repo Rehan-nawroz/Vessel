@@ -1,0 +1,11 @@
+Package {
+    name: "vessel"
+    version: "0.1.0"
+    entry: "vessel.main"
+    deps: [
+        Dep { name: "vessel-core" }
+        Dep { name: "vessel-channel" }
+        Dep { name: "vessel-hypervisor" }
+        Dep { name: "vessel-wire" }
+    ]
+}

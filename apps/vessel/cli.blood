@@ -1,0 +1,351 @@
+namespace vessel
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Eq, Show)
+pub enum AddSource {
+    Catalog { id: str },
+    Apt { pkg: str },
+    Exe { url: str },
+    AppImage { url: str },
+    RecipeFile { path: str },
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    Help,
+    Version,
+    Doctor,
+    Recipes { query: Option<str> },
+    Init { name: str, profile: vessel.core.Profile, cpus: u32, memory_mb: u32, disk_gb: u32 },
+    List,
+    Info { name: str },
+    Add { box: str, source: AddSource, as_name: Option<str> },
+    Remove { box: str, software: str },
+    Destroy { box: str, yes: bool },
+    Run { box: str, software: str, no_ui: bool, keep: bool, accel: Option<str> },
+    Stop { box: str },
+    Status { box: str },
+}
+
+pub fn help_text() -> str {
+    let out = ""
+    out.push("vessel - minimal, GUI-only virtual machines
+")
+    out.push("
+")
+    out.push("USAGE
+")
+    out.push("  vessel <command> [options]
+")
+    out.push("
+")
+    out.push("BOXES
+")
+    out.push("  init <box> [--profile linux-min|windows-min] [--cpus N] [--memory MB] [--disk GB]
+")
+    out.push("  list
+")
+    out.push("  info <box>
+")
+    out.push("  destroy <box> --yes
+")
+    out.push("
+")
+    out.push("SOFTWARE
+")
+    out.push("  recipes [query]
+")
+    out.push("  add <box> <recipe>
+")
+    out.push("  add <box> --apt <pkg> [--as NAME]
+")
+    out.push("  add <box> --exe <url> [--as NAME]
+")
+    out.push("  add <box> --appimage <url> [--as NAME]
+")
+    out.push("  add <box> --recipe <file.json> [--as NAME]
+")
+    out.push("  remove <box> <software>
+")
+    out.push("
+")
+    out.push("RUNNING
+")
+    out.push("  run <box> <software> [--no-ui] [--keep] [--accel auto|tcg|kvm|whpx|hvf]
+")
+    out.push("  stop <box>
+")
+    out.push("  status <box>
+")
+    out.push("
+")
+    out.push("OTHER
+")
+    out.push("  doctor
+")
+    out.push("  version
+")
+    out.push("  help
+")
+    out
+}
+
+pub fn parse(args: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    if args.len() == 0 { return .Ok(.Help) }
+    let head = args[0]
+    let rest = args.slice(1, args.len())
+    match head {
+        "help" | "--help" | "-h" => .Ok(.Help),
+        "version" | "--version" | "-V" => .Ok(.Version),
+        "doctor" => parse_doctor(rest),
+        "recipes" => parse_recipes(rest),
+        "init" => parse_init(rest),
+        "list" | "ls" => parse_no_args(rest, .List, "list"),
+        "info" | "show" => parse_info(rest),
+        "add" => parse_add(rest),
+        "remove" | "rm" => parse_remove(rest),
+        "destroy" => parse_destroy(rest),
+        "run" | "start" => parse_run(rest),
+        "stop" => parse_stop(rest),
+        "status" | "ps" => parse_status(rest),
+        _ => .Err(usage("unknown command '$head' - run `vessel help`")),
+    }
+}
+
+priv fn usage(message: str) -> vessel.core.VesselError {
+    vessel.core.VesselError.Usage { message: message.clone() }
+}
+
+priv fn parse_no_args(rest: Vec<str>, cmd: Command, name: str) -> Result<Command, vessel.core.VesselError> {
+    if rest.len() == 0 { return .Ok(cmd.clone()) }
+    if rest.len() == 1 && (rest[0] == "--help" || rest[0] == "-h") { return .Ok(.Help) }
+    .Err(usage("$name takes no arguments"))
+}
+
+priv fn parse_doctor(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    parse_no_args(rest, .Doctor, "doctor")
+}
+
+priv fn parse_recipes(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    if rest.len() == 0 { return .Ok(.Recipes { query: .None }) }
+    if rest.len() == 1 {
+        if rest[0] == "--help" || rest[0] == "-h" { return .Ok(.Help) }
+        return .Ok(.Recipes { query: .Some(rest[0].clone()) })
+    }
+    .Err(usage("vessel recipes [query]"))
+}
+
+priv fn parse_info(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    if rest.len() == 1 {
+        if rest[0] == "--help" || rest[0] == "-h" { return .Ok(.Help) }
+        return .Ok(.Info { name: rest[0].clone() })
+    }
+    .Err(usage("vessel info <box>"))
+}
+
+priv fn parse_remove(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    if rest.len() == 2 {
+        if rest[0] == "--help" || rest[0] == "-h" { return .Ok(.Help) }
+        return .Ok(.Remove { box: rest[0].clone(), software: rest[1].clone() })
+    }
+    .Err(usage("vessel remove <box> <software>"))
+}
+
+priv fn parse_stop(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    if rest.len() == 1 {
+        if rest[0] == "--help" || rest[0] == "-h" { return .Ok(.Help) }
+        return .Ok(.Stop { box: rest[0].clone() })
+    }
+    .Err(usage("vessel stop <box>"))
+}
+
+priv fn parse_status(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    if rest.len() == 1 {
+        if rest[0] == "--help" || rest[0] == "-h" { return .Ok(.Help) }
+        return .Ok(.Status { box: rest[0].clone() })
+    }
+    .Err(usage("vessel status <box>"))
+}
+
+priv fn parse_number(rest: Vec<str>, i: u64, flag: str) -> Result<u64, vessel.core.VesselError> {
+    if i + 1 >= rest.len() { return .Err(usage("$flag needs a number")) }
+    let parsed: Option<u64> = try std.num.parse_u64(rest[i + 1])
+    if parsed is .Some(n) { return .Ok(n) }
+    .Err(usage("$flag expects a positive number, got '${rest[i + 1]}'"))
+}
+
+priv fn parse_init(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    let name: Option<str> = .None
+    let profile: vessel.core.Profile = .LinuxMin
+    let cpus: u32 = 2
+    let memory_mb: u32 = 1024
+    let disk_gb: u32 = 8
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(.Help)
+        } else if a == "--profile" {
+            if i + 1 >= rest.len() { return .Err(usage("--profile needs linux-min or windows-min")) }
+            if vessel.core.Profile.parse(rest[i + 1]) is .Some(p) {
+                profile = p
+            } else {
+                return .Err(usage("unknown profile '${rest[i + 1]}' (use linux-min or windows-min)"))
+            }
+            i += 2
+        } else if a == "--cpus" {
+            let n = parse_number(rest, i, "--cpus")?
+            if n == 0 || n > 64 { return .Err(usage("--cpus must be between 1 and 64")) }
+            cpus = n.to_u32()
+            i += 2
+        } else if a == "--memory" {
+            let n = parse_number(rest, i, "--memory")?
+            if n < 128 || n > 65536 { return .Err(usage("--memory must be between 128 and 65536 (MB)")) }
+            memory_mb = n.to_u32()
+            i += 2
+        } else if a == "--disk" {
+            let n = parse_number(rest, i, "--disk")?
+            if n == 0 || n > 1024 { return .Err(usage("--disk must be between 1 and 1024 (GB)")) }
+            disk_gb = n.to_u32()
+            i += 2
+        } else if a.starts_with("-") {
+            return .Err(usage("unknown option '$a' for init"))
+        } else {
+            if name is .Some(_) { return .Err(usage("vessel init <box> [options] takes one box name")) }
+            name = .Some(a.clone())
+            i += 1
+        }
+    }
+    if name is .None {
+        return .Err(usage("vessel init <box> [--profile linux-min|windows-min] [--cpus N] [--memory MB] [--disk GB]"))
+    }
+    let box_name = name ?? ""
+    .Ok(.Init { name: box_name, profile, cpus, memory_mb, disk_gb })
+}
+
+priv fn parse_add(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    let box: Option<str> = .None
+    let catalog_id: Option<str> = .None
+    let source: Option<AddSource> = .None
+    let as_name: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(.Help)
+        } else if a == "--apt" || a == "--exe" || a == "--appimage" || a == "--recipe" {
+            if source is .Some(_) { return .Err(usage("give only one of --apt, --exe, --appimage, --recipe")) }
+            if i + 1 >= rest.len() { return .Err(usage("$a needs a value")) }
+            let value = rest[i + 1].clone()
+            if a == "--apt" {
+                source = .Some(.Apt { pkg: value })
+            } else if a == "--exe" {
+                source = .Some(.Exe { url: value })
+            } else if a == "--appimage" {
+                source = .Some(.AppImage { url: value })
+            } else {
+                source = .Some(.RecipeFile { path: value })
+            }
+            i += 2
+        } else if a == "--as" {
+            if i + 1 >= rest.len() { return .Err(usage("--as needs a name")) }
+            as_name = .Some(rest[i + 1].clone())
+            i += 2
+        } else if a.starts_with("-") {
+            return .Err(usage("unknown option '$a' for add"))
+        } else {
+            if box is .None {
+                box = .Some(a.clone())
+            } else if catalog_id is .None && source is .None {
+                catalog_id = .Some(a.clone())
+            } else {
+                return .Err(usage("vessel add <box> <recipe> | --apt <pkg> | --exe <url> | --appimage <url> | --recipe <file>"))
+            }
+            i += 1
+        }
+    }
+    if box is .None {
+        return .Err(usage("vessel add <box> <recipe> | --apt <pkg> | --exe <url> | --appimage <url> | --recipe <file>"))
+    }
+    let box_name = box ?? ""
+    if source is .Some(_) && catalog_id is .Some(_) {
+        return .Err(usage("give either a catalog recipe name or one of --apt/--exe/--appimage/--recipe"))
+    }
+    let chosen = if source is .Some(s) {
+        s
+    } else if catalog_id is .Some(id) {
+        AddSource.Catalog { id }
+    } else {
+        return .Err(usage("vessel add <box> <recipe> | --apt <pkg> | --exe <url> | --appimage <url> | --recipe <file>"))
+    }
+    .Ok(.Add { box: box_name, source: chosen, as_name })
+}
+
+priv fn parse_destroy(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    let name: Option<str> = .None
+    let yes = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(.Help)
+        } else if a == "--yes" || a == "-y" {
+            yes = true
+            i += 1
+        } else if a.starts_with("-") {
+            return .Err(usage("unknown option '$a' for destroy"))
+        } else {
+            if name is .Some(_) { return .Err(usage("vessel destroy <box> --yes")) }
+            name = .Some(a.clone())
+            i += 1
+        }
+    }
+    if name is .None { return .Err(usage("vessel destroy <box> --yes")) }
+    let box_name = name ?? ""
+    .Ok(.Destroy { box: box_name, yes })
+}
+
+priv fn parse_run(rest: Vec<str>) -> Result<Command, vessel.core.VesselError> {
+    let box: Option<str> = .None
+    let software: Option<str> = .None
+    let no_ui = false
+    let keep = false
+    let accel: Option<str> = .None
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--help" || a == "-h" {
+            return .Ok(.Help)
+        } else if a == "--no-ui" {
+            no_ui = true
+            i += 1
+        } else if a == "--keep" {
+            keep = true
+            i += 1
+        } else if a == "--accel" {
+            if i + 1 >= rest.len() { return .Err(usage("--accel needs auto, tcg, kvm, whpx or hvf")) }
+            let value = rest[i + 1]
+            if value != "auto" && value != "tcg" && value != "kvm" && value != "whpx" && value != "hvf" {
+                return .Err(usage("unknown accelerator '$value' (use auto, tcg, kvm, whpx or hvf)"))
+            }
+            accel = .Some(value.clone())
+            i += 2
+        } else if a.starts_with("-") {
+            return .Err(usage("unknown option '$a' for run"))
+        } else {
+            if box is .None {
+                box = .Some(a.clone())
+            } else if software is .None {
+                software = .Some(a.clone())
+            } else {
+                return .Err(usage("vessel run <box> <software> [--no-ui] [--keep] [--accel auto|tcg|kvm|whpx|hvf]"))
+            }
+            i += 1
+        }
+    }
+    if box is .None || software is .None {
+        return .Err(usage("vessel run <box> <software> [--no-ui] [--keep] [--accel auto|tcg|kvm|whpx|hvf]"))
+    }
+    .Ok(.Run { box: box ?? "", software: software ?? "", no_ui, keep, accel })
+}

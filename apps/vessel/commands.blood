@@ -1,0 +1,374 @@
+namespace vessel
+
+pub fn dispatch(parsed: Result<Command, vessel.core.VesselError>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } {
+    match parsed {
+        .Ok(cmd) => run_command(cmd, home),
+        .Err(e) => {
+            fail_line(vessel.core.VesselError.message(e))
+            1
+        }
+    }
+}
+
+pub fn run_command(cmd: Command, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } {
+    let result: Result<(), vessel.core.VesselError> = try execute(cmd, home)
+    match result {
+        .Ok(_) => 0,
+        .Err(e) => {
+            fail_line(vessel.core.VesselError.message(e))
+            1
+        }
+    }
+}
+
+priv fn execute(cmd: Command, home: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    match cmd {
+        .Help => say(help_text())?,
+        .Version => say("vessel $VERSION\n")?,
+        .Doctor => cmd_doctor(home)?,
+        .Recipes { query } => cmd_recipes(query)?,
+        .Init { name, profile, cpus, memory_mb, disk_gb } => cmd_init(home, name, profile, cpus, memory_mb, disk_gb)?,
+        .List => cmd_list(home)?,
+        .Info { name } => cmd_info(home, name)?,
+        .Add { box, source, as_name } => cmd_add(home, box, source, as_name)?,
+        .Remove { box, software } => cmd_remove(home, box, software)?,
+        .Destroy { box, yes } => cmd_destroy(home, box, yes)?,
+        .Run { box, software, no_ui, keep, accel } => cmd_run(home, box, software, no_ui, keep, accel)?,
+        .Stop { box } => cmd_stop(home, box)?,
+        .Status { box } => cmd_status(home, box)?,
+    }
+}
+
+pub fn say(text: str) -> () needs { std.sys.Stdio } fails { vessel.core.VesselError } {
+    std.sys.Stdio.write_out(text) catch {
+        e => fail vessel.core.VesselError.Io { path: "stdout", message: "$e" },
+    }
+}
+
+pub fn fail_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vessel: $text")
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000000
+}
+
+pub fn slug_from_url(url: str, fallback: str) -> str fails { vessel.core.VesselError } {
+    let start: u64 = 0
+    for i in 0..url.len() {
+        if url.byte(i) == 47 { start = i + 1 }
+    }
+    let end: u64 = url.len()
+    for i in start..url.len() {
+        let c = url.byte(i)
+        if c == 63 || c == 35 {
+            end = i
+            break
+        }
+    }
+    let stem_end: u64 = end
+    for i in start..end {
+        if url.byte(i) == 46 {
+            stem_end = i
+            break
+        }
+    }
+    let buf = Vec.new<u8>()
+    let last_dash = false
+    for i in start..stem_end {
+        let raw = url.byte(i)
+        let c = if raw >= 65 && raw <= 90 { raw + 32 } else { raw }
+        let keep = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        if keep {
+            buf.push(c)
+            last_dash = false
+        } else if !last_dash && buf.len() > 0 {
+            buf.push(45)
+            last_dash = true
+        }
+    }
+    while buf.len() > 0 {
+        if buf[buf.len() - 1] != 45 { break }
+        let dropped = buf.pop() ?? 0
+        let _ = dropped
+    }
+    if buf.len() == 0 { return fallback.clone() }
+    std.text.from_utf8(buf) catch {
+        std.Malformed { at } => fail .BadRecipe { reason: "internal: slug is not UTF-8 at byte $at" },
+    }
+}
+
+priv fn cmd_doctor(home: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let boxes = vessel.core.list(home)?
+    let recipes = vessel.core.catalog().len()
+    let info = vessel.hypervisor.probe()
+    say("vessel $VERSION doctor\n")?
+    say("  home:    $home\n")?
+    say("  boxes:   ${boxes.len()}\n")?
+    say("  recipes: $recipes\n")?
+    if info.qemu_found {
+        say("  qemu:    ${info.qemu} (${info.qemu_version})\n")?
+    } else {
+        say("  qemu:    NOT FOUND ('${info.qemu}'; install qemu-system-x86_64 or set VESSEL_QEMU)\n")?
+    }
+    let kvm = if info.kvm_available { "yes" } else { "no" }
+    say("  host:    ${vessel.hypervisor.HostOs.id(info.host_os)} (default accel: ${vessel.hypervisor.Accel.id(info.default_accel)}, kvm: $kvm)\n")?
+    let base = vessel.core.base_image_path(home, .LinuxMin)
+    let base_ok = std.sys.Fs.exists(base) catch { std.sys.IoError { .. } => false }
+    if base_ok {
+        say("  image:   linux-min base present at $base\n")?
+    } else {
+        say("  image:   linux-min base not cached yet (provisioning lands in Phase 4)\n")?
+    }
+}
+
+priv fn cmd_init(home: str, name: str, profile: vessel.core.Profile, cpus: u32, memory_mb: u32, disk_gb: u32) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { vessel.core.VesselError } {
+    let spec = vessel.core.BoxSpec {
+        name: name.clone()
+        profile
+        cpus
+        memory_mb
+        disk_gb
+        created_at: now_secs()
+    }
+    vessel.core.create(home, spec)?
+    say("created box '$name' (${vessel.core.Profile.id(profile)}, $cpus cpus, $memory_mb MB, $disk_gb GB disk)\n")?
+    say("next: vessel add $name <recipe>   (list them with `vessel recipes`)\n")?
+}
+
+priv fn cmd_list(home: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { vessel.core.VesselError } {
+    let boxes = vessel.core.list(home)?
+    if boxes.len() == 0 {
+        say("no boxes yet. create one with: vessel init <name>\n")?
+        return
+    }
+    say("${pad_right("NAME", 18)} ${pad_right("PROFILE", 11)} ${pad_right("CPUS", 5)} ${pad_right("MEMORY", 8)} ${pad_right("DISK", 6)} SOFTWARE\n")?
+    for b in boxes {
+        say("${pad_right(b.name, 18)} ${pad_right(vessel.core.Profile.id(b.profile), 11)} ${pad_right("${b.cpus}", 5)} ${pad_right("${b.memory_mb}M", 8)} ${pad_right("${b.disk_gb}G", 6)} ${b.software.len()}\n")?
+    }
+}
+
+priv fn cmd_info(home: str, name: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { vessel.core.VesselError } {
+    let spec = vessel.core.load(home, name)?
+    say("box ${spec.name}\n")?
+    say("  profile:  ${vessel.core.Profile.id(spec.profile)}\n")?
+    say("  cpus:     ${spec.cpus}\n")?
+    say("  memory:   ${spec.memory_mb} MB\n")?
+    say("  disk:     ${spec.disk_gb} GB\n")?
+    say("  created:  ${spec.created_at}\n")?
+    if spec.software.len() == 0 {
+        say("  software: none yet (add with: vessel add ${spec.name} <recipe>)\n")?
+        return
+    }
+    say("  software:\n")?
+    for sw in spec.software {
+        let state = if sw.installed { "installed" } else { "pending" }
+        say("    ${pad_right(sw.name, 20)} ${pad_right(vessel.core.Runtime.label(sw.recipe.runtime), 9)} $state\n")?
+    }
+}
+
+priv fn cmd_recipes(query: Option<str>) -> () needs { std.sys.Stdio } fails { vessel.core.VesselError } {
+    let all = vessel.core.catalog()
+    let shown: u64 = 0
+    say("${pad_right("RECIPE", 20)} ${pad_right("RUNTIME", 9)} ${pad_right("TITLE", 24)} PACKAGES\n")?
+    for r in all {
+        let keep = if query is .Some(raw) {
+            let q = std.text.ascii_lower_str(raw)
+            let id = std.text.ascii_lower_str(r.id)
+            let title = std.text.ascii_lower_str(r.title)
+            let notes = std.text.ascii_lower_str(r.notes)
+            id.contains(q) || title.contains(q) || notes.contains(q)
+        } else {
+            true
+        }
+        if keep {
+            shown += 1
+            let pkgs = std.text.join(r.packages, ",")
+            say("${pad_right(r.id, 20)} ${pad_right(vessel.core.Runtime.label(r.runtime), 9)} ${pad_right(r.title, 24)} $pkgs\n")?
+        }
+    }
+    if shown == 0 { say("no recipes match\n")? }
+}
+
+priv fn read_recipe_file(path: str) -> str needs { std.sys.Fs } fails { vessel.core.VesselError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Io { path: path.clone(), message: "cannot read recipe file" },
+        std.Malformed { .. } => fail .BadRecipe { reason: "$path is not valid UTF-8" },
+    }
+}
+
+pub fn resolve_recipe(source: AddSource, as_name: Option<str>) -> vessel.core.Recipe needs { std.sys.Fs } fails { vessel.core.VesselError } {
+    let recipe = match source {
+        .Catalog { id } => {
+            let found = vessel.core.find(id)
+            match found {
+                .Some(r) => r,
+                .None => fail .NotFound { what: "recipe '$id' (see `vessel recipes`)" },
+            }
+        }
+        .Apt { pkg } => vessel.core.apt_recipe(pkg),
+        .Exe { url } => vessel.core.exe_recipe(slug_from_url(url, "win-app")?, url),
+        .AppImage { url } => vessel.core.appimage_recipe(slug_from_url(url, "appimage-app")?, url),
+        .RecipeFile { path } => {
+            let text = read_recipe_file(path)?
+            vessel.core.recipe_from_json(text)?
+        }
+    }
+    let out = recipe
+    if as_name is .Some(n) {
+        if !vessel.core.valid_box_name(n) {
+            fail .BadRecipe { reason: "software name '$n' must match [a-z0-9][a-z0-9_-]{0,31}" }
+        }
+        out.id = n.clone()
+        out.title = n.clone()
+    }
+    vessel.core.validate_recipe(out)?
+    out
+}
+
+priv fn cmd_add(home: str, box_name: str, source: AddSource, as_name: Option<str>) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { vessel.core.VesselError } {
+    let spec = vessel.core.load(home, box_name)?
+    let recipe = resolve_recipe(source, as_name)?
+    let sw_name = recipe.id.clone()
+    let runtime_label = vessel.core.Runtime.label(recipe.runtime)
+    vessel.core.add_software(mut spec, recipe, now_secs())?
+    vessel.core.save(home, spec)?
+    say("added '$sw_name' to box '$box_name' ($runtime_label). it installs inside the box on first run.\n")?
+}
+
+priv fn cmd_remove(home: str, box_name: str, software: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { vessel.core.VesselError } {
+    let spec = vessel.core.load(home, box_name)?
+    vessel.core.remove_software(mut spec, software)?
+    vessel.core.save(home, spec)?
+    say("removed '$software' from box '$box_name'\n")?
+}
+
+priv fn cmd_destroy(home: str, box_name: str, yes: bool) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    if !yes {
+        fail .Usage { message: "destroying a box deletes its disk and manifest; pass --yes to confirm" }
+    }
+    let _ = vessel.core.load(home, box_name)?
+    if vessel.hypervisor.status(home, box_name) is .Running { pid, .. } {
+        fail .Usage { message: "box '$box_name' is running (pid $pid); stop it first with: vessel stop $box_name" }
+    }
+    vessel.core.destroy(home, box_name)?
+    say("destroyed box '$box_name'\n")?
+}
+
+priv fn cmd_run(home: str, box_name: str, software: str, no_ui: bool, keep: bool, accel_text: Option<str>) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let _ = no_ui
+    let spec = vessel.core.load(home, box_name)?
+    let sw = vessel.core.find_software(spec, software)
+    if sw is .None {
+        fail .NotFound { what: "software '$software' in box '$box_name' (add it with: vessel add $box_name $software)" }
+    }
+    let accel = if accel_text is .Some(t) {
+        vessel.hypervisor.Accel.parse(t) ?? .Auto
+    } else {
+        vessel.hypervisor.Accel.Auto
+    }
+    let listener = vessel.channel.listen() catch {
+        e => fail .Channel { message: vessel.channel.ChannelError.message(e) },
+    }
+    defer listener.close()
+    let channel_port = vessel.channel.Listener.port(listener)
+    let disk_path = vessel.core.disk_path(home, box_name)
+    let disk_ok = std.sys.Fs.exists(disk_path) catch { std.sys.IoError { .. } => false }
+    let kernel_path = vessel.core.base_kernel_path(home, spec.profile)
+    let initrd_path = vessel.core.base_initrd_path(home, spec.profile)
+    let kernel_ok = std.sys.Fs.exists(kernel_path) catch { std.sys.IoError { .. } => false }
+    let initrd_ok = std.sys.Fs.exists(initrd_path) catch { std.sys.IoError { .. } => false }
+    let direct = !disk_ok && kernel_ok && initrd_ok
+    let media = if disk_ok {
+        vessel.hypervisor.BootMedia { disk: disk_path }
+    } else if direct {
+        vessel.hypervisor.BootMedia { kernel: kernel_path, initrd: initrd_path, append: "console=ttyS0 rdinit=/vessel-init quiet" }
+    } else {
+        vessel.hypervisor.BootMedia {}
+    }
+    let vm = vessel.hypervisor.start(home, spec, accel, channel_port, media)?
+    if !disk_ok && !direct {
+        say("note: box '$box_name' has no base image yet; started an empty headless VM\n")?
+    }
+    say("box '$box_name' running: pid ${vm.pid}, accel ${vessel.hypervisor.Accel.id(vm.accel)}, qmp 127.0.0.1:${vm.qmp_port}, channel 127.0.0.1:${vm.channel_port}\n")?
+    let conn = vessel.channel.Listener.accept(listener, 5000) catch {
+        e => {
+            let _ = vessel.hypervisor.stop(home, box_name, 5000)
+            fail .Channel { message: vessel.channel.ChannelError.message(e) }
+        },
+    }
+    defer conn.close()
+    say("channel connected (QEMU chardev is attached)\n")?
+    let greeted: Result<vessel.wire.Ready, str> = if disk_ok || direct {
+        greet_agent(mut conn, 60000)
+    } else {
+        .Err("the box has no bootable image yet (no disk and no kernel/initramfs)")
+    }
+    match greeted {
+        .Ok(ready) => say("agent ready: ${ready.agent} on ${ready.os} (protocol ${ready.proto}); ping 42 -> pong 42\n")?,
+        .Err(e) => say("warning: no answer from the guest agent: $e (serial console: ${vessel.hypervisor.run_paths(home, box_name).console})\n")?,
+    }
+    if keep {
+        say("leaving box running (--keep); stop it with: vessel stop $box_name\n")?
+        return
+    }
+    vessel.channel.Conn.send(mut conn, .Shutdown, 0, Vec.new()) catch {
+        e => {
+            let _ = e
+            ()
+        },
+    }
+    let outcome = vessel.hypervisor.stop(home, box_name, 5000)
+    match outcome {
+        .Stopped => say("stopped box '$box_name'\n")?,
+        .NotRunning => say("box '$box_name' had already stopped\n")?,
+    }
+}
+
+/// Waits for the guest agent's `Ready`, greets it with `Hello`, and checks a
+/// `Ping`/`Pong` round trip on the control channel.
+priv fn greet_agent(mut conn: vessel.channel.Conn, timeout_ms: u64) -> Result<vessel.wire.Ready, str> needs { std.sys.Net, std.sys.Clock } {
+    let ready = vessel.channel.Conn.recv_json_within<vessel.wire.Ready>(mut conn, .Ready, timeout_ms) catch {
+        e => return .Err(vessel.channel.ChannelError.message(e)),
+    }
+    if ready.proto != vessel.wire.PROTO {
+        return .Err("agent speaks protocol ${ready.proto}, host speaks ${vessel.wire.PROTO}")
+    }
+    vessel.channel.Conn.send_json(mut conn, .Hello, 0, vessel.wire.Hello {}) catch {
+        e => return .Err(vessel.channel.ChannelError.message(e)),
+    }
+    vessel.channel.Conn.send_json(mut conn, .Ping, 0, vessel.wire.Ping { nonce: 42 }) catch {
+        e => return .Err(vessel.channel.ChannelError.message(e)),
+    }
+    let pong = vessel.channel.Conn.recv_json_within<vessel.wire.Pong>(mut conn, .Pong, timeout_ms) catch {
+        e => return .Err(vessel.channel.ChannelError.message(e)),
+    }
+    if pong.nonce != 42 {
+        return .Err("agent answered ping 42 with ${pong.nonce}")
+    }
+    .Ok(ready)
+}
+
+priv fn cmd_stop(home: str, box_name: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process } fails { vessel.core.VesselError } {
+    let _ = vessel.core.load(home, box_name)?
+    let outcome = vessel.hypervisor.stop(home, box_name, 5000)
+    match outcome {
+        .Stopped => say("stopped box '$box_name'\n")?,
+        .NotRunning => say("box '$box_name' is not running\n")?,
+    }
+}
+
+priv fn cmd_status(home: str, box_name: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    let _ = vessel.core.load(home, box_name)?
+    match vessel.hypervisor.status(home, box_name) {
+        .Stopped => say("box '$box_name' is not running\n")?,
+        .Running { pid, qmp_status, qmp_port } => say("box '$box_name' is running: pid $pid, status $qmp_status, qmp 127.0.0.1:$qmp_port\n")?,
+        .Stale { pid } => say("box '$box_name' has stale run state (pid $pid is not answering); run `vessel stop $box_name` to clean up\n")?,
+    }
+}

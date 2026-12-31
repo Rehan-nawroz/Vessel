@@ -1,0 +1,153 @@
+namespace vessel_agent
+
+/// Xlib `XImage` prefix (Xlib.h) — enough to read width, height, stride, and pixels.
+/// The trailing function-pointer table is intentionally not declared: the struct is
+/// only ever read, never sized or allocated from Blood.
+@repr(C)
+@derive(Copy)
+pub struct XImage {
+    pub width: i32
+    pub height: i32
+    pub xoffset: i32
+    pub format: i32
+    pub data: std.ffi.Ptr<u8>
+    pub byte_order: i32
+    pub bitmap_unit: i32
+    pub bitmap_bit_order: i32
+    pub bitmap_pad: i32
+    pub depth: i32
+    pub bytes_per_line: i32
+    pub bits_per_pixel: i32
+}
+
+/// X11 + XTEST entry points from libX11 and libXtst. The agent opens one display per
+/// app session (the private Xvfb), captures the root window with XGetImage, and injects
+/// input with XTEST.
+pub shareable extern service X11 {
+    fn open_display(name: Option<std.ffi.CStr>) -> Option<std.ffi.MutPtr<u8>> = "XOpenDisplay";
+    fn close_display(dpy: std.ffi.MutPtr<u8>) -> i32 = "XCloseDisplay";
+    fn default_root_window(dpy: std.ffi.Ptr<u8>) -> u64 = "XDefaultRootWindow";
+    fn get_image(dpy: std.ffi.Ptr<u8>, drawable: u64, x: i32, y: i32, width: u32, height: u32, plane_mask: u64, format: i32) -> Option<std.ffi.MutPtr<XImage>> = "XGetImage";
+    fn destroy_image(img: std.ffi.MutPtr<XImage>) -> i32 = "XDestroyImage";
+    fn keysym_to_keycode(dpy: std.ffi.Ptr<u8>, keysym: u64) -> u8 = "XKeysymToKeycode";
+    fn test_fake_motion_event(dpy: std.ffi.Ptr<u8>, screen: i32, x: i32, y: i32, delay: u64) -> i32 = "XTestFakeMotionEvent";
+    fn test_fake_button_event(dpy: std.ffi.Ptr<u8>, button: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeButtonEvent";
+    fn test_fake_key_event(dpy: std.ffi.Ptr<u8>, keycode: u32, is_press: i32, delay: u64) -> i32 = "XTestFakeKeyEvent";
+    fn flush(dpy: std.ffi.Ptr<u8>) -> i32 = "XFlush";
+    fn sync(dpy: std.ffi.Ptr<u8>, discard: i32) -> i32 = "XSync";
+    fn resize_window(dpy: std.ffi.Ptr<u8>, window: u64, width: u32, height: u32) -> i32 = "XResizeWindow";
+}
+
+/// libc `fcntl`, used to put the virtio-serial port into non-blocking mode.
+pub shareable extern service LibcSys {
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl";
+}
+
+/// Linux x86-64 `fcntl` constants: F_SETFL and O_NONBLOCK.
+pub const F_SETFL: i32 = 4
+pub const O_NONBLOCK: i32 = 2048
+
+@derive(Copy)
+pub struct XDisplay {
+    dpy: std.ffi.MutPtr<u8>
+    root: u64
+    width: u32
+    height: u32
+}
+
+/// Opens `display_name` (for example `:10`) and remembers the root window to capture.
+pub fn open_display(display_name: str, width: u32, height: u32) -> Option<XDisplay> needs { std.mem.Arena, X11 } {
+    let name = std.ffi.CStr.from_str(display_name) catch {
+        std.Malformed { .. } => return .None,
+    }
+    let opened = X11.open_display(.Some(name))
+    match opened {
+        .Some(dpy) => {
+            let root = X11.default_root_window(std.ffi.Ptr.as_const(dpy))
+            .Some(XDisplay { dpy, root, width, height })
+        }
+        .None => .None,
+    }
+}
+
+pub fn XDisplay.close(move d: XDisplay) needs { X11 } {
+    let _ = X11.close_display(d.dpy)
+}
+
+pub struct CapturedImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u32>
+}
+
+/// Grabs the whole virtual screen as 32-bit pixels (BGRX on little-endian Xvfb, i.e.
+/// already in the byte order the host's BGRA frames expect).
+pub fn XDisplay.capture(d: XDisplay) -> Option<CapturedImage> needs { X11, std.Unsafe } {
+    let got = X11.get_image(std.ffi.Ptr.as_const(d.dpy), d.root, 0, 0, d.width, d.height, 18446744073709551615, 2)
+    match got {
+        .None => .None,
+        .Some(img) => {
+            let info = img.read()
+            let w = info.width.to_u32()
+            let h = info.height.to_u32()
+            let stride = info.bytes_per_line.to_u64()
+            let pixels = Vec.with_capacity<u32>(w.to_u64() * h.to_u64())
+            for y in 0..h.to_u64() {
+                let row_addr = info.data.byte_add(y * stride).raw()
+                let row = std.ffi.Ptr<u32>.from_raw(row_addr)
+                for x in 0..w.to_u64() {
+                    pixels.push(row.read_at(x))
+                }
+            }
+            let _ = X11.destroy_image(img)
+            .Some(CapturedImage { width: w, height: h, pixels })
+        }
+    }
+}
+
+pub fn XDisplay.pointer_move(d: XDisplay, x: i32, y: i32) needs { X11 } {
+    let _ = X11.test_fake_motion_event(std.ffi.Ptr.as_const(d.dpy), -1, x, y, 0)
+}
+
+pub fn XDisplay.button(d: XDisplay, button: u8, down: bool) needs { X11 } {
+    let press = if down { 1 } else { 0 }
+    let _ = X11.test_fake_button_event(std.ffi.Ptr.as_const(d.dpy), button.to_u32(), press, 0)
+}
+
+pub fn XDisplay.scroll(d: XDisplay, dy: i32) needs { X11 } {
+    if dy == 0 { return }
+    let button: u8 = if dy > 0 { 4 } else { 5 }
+    let steps = if dy > 0 { dy } else { -dy }
+    for _ in 0..steps.to_u64() {
+        d.button(button, true)
+        d.button(button, false)
+    }
+}
+
+pub fn XDisplay.key(d: XDisplay, keysym: u32, down: bool) needs { X11 } {
+    let kc = X11.keysym_to_keycode(std.ffi.Ptr.as_const(d.dpy), keysym.to_u64())
+    if kc != 0 {
+        let press = if down { 1 } else { 0 }
+        let _ = X11.test_fake_key_event(std.ffi.Ptr.as_const(d.dpy), kc.to_u32(), press, 0)
+    }
+}
+
+/// Types ASCII text by pressing and releasing each character's keysym.
+pub fn XDisplay.text(d: XDisplay, text: str) needs { X11 } {
+    for i in 0..text.len() {
+        let c = text.byte(i).to_u32()
+        if c < 128 {
+            d.key(c, true)
+            d.key(c, false)
+        }
+    }
+}
+
+pub fn XDisplay.flush(d: XDisplay) needs { X11 } {
+    let _ = X11.flush(std.ffi.Ptr.as_const(d.dpy))
+}
+
+pub fn XDisplay.resize_root(d: XDisplay, width: u32, height: u32) needs { X11 } {
+    let _ = X11.resize_window(std.ffi.Ptr.as_const(d.dpy), d.root, width, height)
+    let _ = X11.sync(std.ffi.Ptr.as_const(d.dpy), 0)
+}

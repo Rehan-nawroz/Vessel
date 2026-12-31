@@ -1,0 +1,222 @@
+namespace vessel_agent.tests
+
+test "diff_tiles reports nothing for identical frames" {
+    let frame = Vec.filled<u32>(16 * 16, 7)
+    let rects = vessel_agent.diff_tiles(frame.view_of(), frame.view_of(), 16, 16)
+    assert rects.len() == 0
+}
+
+test "diff_tiles finds one changed tile and clamps edge tiles" {
+    let prev = Vec.filled<u32>(40 * 40, 0)
+    let cur = Vec.filled<u32>(40 * 40, 0)
+    cur[35 * 40 + 35] = 99
+    let rects = vessel_agent.diff_tiles(prev.view_of(), cur.view_of(), 40, 40)
+    assert rects.len() == 1
+    let r = rects[0]
+    assert r.x == 32
+    assert r.y == 32
+    assert r.w == 8
+    assert r.h == 8
+
+    cur[0] = 1
+    let two = vessel_agent.diff_tiles(prev.view_of(), cur.view_of(), 40, 40)
+    assert two.len() == 2
+    assert two[0].x == 0
+    assert two[0].w == 32
+    assert two[0].h == 32
+    assert two[1].x == 32
+    assert two[1].w == 8
+}
+
+test "diff_tiles coalesces adjacent dirty tiles into one run" {
+    let prev = Vec.filled<u32>(100 * 40, 0)
+    let cur = Vec.filled<u32>(100 * 40, 0)
+    cur[5 * 100 + 5] = 1
+    cur[5 * 100 + 40] = 1
+    cur[5 * 100 + 70] = 1
+    let rects = vessel_agent.diff_tiles(prev.view_of(), cur.view_of(), 100, 40)
+    assert rects.len() == 1
+    let r = rects[0]
+    assert r.x == 0
+    assert r.y == 0
+    assert r.w == 96
+    assert r.h == 32
+}
+
+test "diff_tiles rejects mismatched frames" {
+    let a = Vec.filled<u32>(10, 0)
+    let b = Vec.filled<u32>(20, 0)
+    assert vessel_agent.diff_tiles(a.view_of(), b.view_of(), 10, 1).len() == 0
+    assert vessel_agent.diff_tiles(a.view_of(), a.view_of(), 0, 0).len() == 0
+}
+
+test "extract_rect emits bgra bytes row-major" {
+    let pixels = Vec.filled<u32>(4 * 2, 0)
+    pixels[0] = 0x00FF8040
+    pixels[1] = 0x00112233
+    pixels[4] = 0x00AABBCC
+    let rect = vessel_agent.TileRect { x: 0, y: 0, w: 2, h: 2 }
+    let bytes = vessel_agent.extract_rect(pixels.view_of(), 4, rect)
+    assert bytes.len() == 16
+    assert bytes[0] == 0x40
+    assert bytes[1] == 0x80
+    assert bytes[2] == 0xFF
+    assert bytes[3] == 0x00
+    assert bytes[4] == 0x33
+    assert bytes[5] == 0x22
+    assert bytes[6] == 0x11
+    assert bytes[8] == 0xCC
+    assert bytes[9] == 0xBB
+    assert bytes[10] == 0xAA
+
+    let sub = vessel_agent.TileRect { x: 0, y: 1, w: 1, h: 1 }
+    let one = vessel_agent.extract_rect(pixels.view_of(), 4, sub)
+    assert one.len() == 4
+    assert one[0] == 0xCC
+}
+
+test "decode_incoming understands host frames" {
+    let ping = vessel.wire.Frame { kind: .Ping, seq: 1, session: 0, payload: vessel.wire.json_bytes(vessel.wire.Ping { nonce: 9 }) }
+    match vessel_agent.decode_incoming(ping) {
+        .Ping { nonce } => assert nonce == 9,
+        _ => assert false,
+    }
+    let start = vessel.wire.Frame {
+        kind: .StartApp
+        seq: 2
+        session: 0
+        payload: vessel.wire.json_bytes(vessel.wire.StartApp { session: 4, argv: ["xterm"], width: 800, height: 500, title: "XTerm" })
+    }
+    match vessel_agent.decode_incoming(start) {
+        .StartApp { msg } => {
+            assert msg.session == 4
+            assert msg.argv[0] == "xterm"
+            assert msg.width == 800
+        }
+        _ => assert false,
+    }
+    let input = vessel.wire.Frame {
+        kind: .Input
+        seq: 3
+        session: 0
+        payload: vessel.wire.json_bytes(vessel.wire.Input { session: 4, events: [.PointerMove { x: 1, y: 2 }] })
+    }
+    match vessel_agent.decode_incoming(input) {
+        .Input { msg } => {
+            assert msg.session == 4
+            assert msg.events.len() == 1
+        }
+        _ => assert false,
+    }
+    let shutdown = vessel.wire.Frame { kind: .Shutdown, seq: 4, session: 0, payload: Vec.new() }
+    match vessel_agent.decode_incoming(shutdown) {
+        .Shutdown => ()
+        _ => assert false,
+    }
+    let stop = vessel.wire.Frame { kind: .StopApp, seq: 5, session: 0, payload: vessel.wire.json_bytes(vessel.wire.StopApp { session: 4 }) }
+    match vessel_agent.decode_incoming(stop) {
+        .StopApp { session } => assert session == 4,
+        _ => assert false,
+    }
+    let install = vessel.wire.Frame {
+        kind: .InstallApp
+        seq: 6
+        session: 0
+        payload: vessel.wire.json_bytes(vessel.wire.InstallApp { software: "xterm", runtime: 0, packages: ["xterm"], install: [] })
+    }
+    match vessel_agent.decode_incoming(install) {
+        .InstallApp { msg } => {
+            assert msg.software == "xterm"
+            assert msg.packages[0] == "xterm"
+        }
+        _ => assert false,
+    }
+    let bad = vessel.wire.Frame { kind: .Ping, seq: 7, session: 0, payload: std.bytes.of_str("{oops") }
+    match vessel_agent.decode_incoming(bad) {
+        .Invalid { kind, .. } => assert kind == .Ping,
+        _ => assert false,
+    }
+    let unknown = vessel.wire.Frame { kind: .Pong, seq: 8, session: 0, payload: Vec.new() }
+    match vessel_agent.decode_incoming(unknown) {
+        .Unknown { kind } => assert kind == .Pong,
+        _ => assert false,
+    }
+}
+
+test "install_commands plan per runtime" {
+    let apt = vessel_agent.install_commands(0, ["xterm", "xauth"], [])
+    assert apt.len() == 2
+    assert apt[0].contains("apt-get update")
+    assert apt[1].contains("apt-get install -y --no-install-recommends xterm xauth")
+
+    let wine = vessel_agent.install_commands(4, ["wine", "wget"], ["wine /root/npp.exe /S"])
+    assert wine.len() == 3
+    assert wine[1].contains("wine wget")
+    assert wine[2] == "wine /root/npp.exe /S"
+
+    let apk = vessel_agent.install_commands(1, ["xterm"], [])
+    assert apk.len() == 1
+    assert apk[0] == "apk add --no-cache xterm"
+
+    let flatpak = vessel_agent.install_commands(2, ["org.gnome.gedit"], [])
+    assert flatpak.len() == 2
+    assert flatpak[1].contains("flatpak install -y flathub org.gnome.gedit")
+
+    let custom = vessel_agent.install_commands(6, [], ["echo hi"])
+    assert custom.len() == 1
+    assert custom[0] == "echo hi"
+
+    let appimage = vessel_agent.install_commands(3, ["libfuse2"], [])
+    assert appimage.len() == 2
+    assert appimage[1].contains("apt-get install")
+
+    assert vessel_agent.runtime_name(0) == "apt"
+    assert vessel_agent.runtime_name(4) == "wine"
+    assert vessel_agent.runtime_name(6) == "custom"
+    assert vessel_agent.runtime_name(99) == "unknown"
+    assert vessel_agent.join_words(["a", "b", "c"]) == "a b c"
+    assert vessel_agent.join_words([]) == ""
+}
+
+test "fetch_commands download and optionally chmod" {
+    let plain = vessel_agent.fetch_commands("https://example.test/a.exe", "/root/a.exe", false)
+    assert plain.len() == 1
+    assert plain[0] == "curl -fsSL -o '/root/a.exe' 'https://example.test/a.exe'"
+    let exe = vessel_agent.fetch_commands("https://example.test/app.AppImage", "/root/app.AppImage", true)
+    assert exe.len() == 2
+    assert exe[1] == "chmod +x '/root/app.AppImage'"
+}
+
+test "x11 capture and input against a live display" {
+    provide { std.sys.Host, std.Unsafe, vessel_agent.X11, std.mem.Arena } {
+        let configured = std.sys.Env.var("VESSEL_TEST_DISPLAY")
+        if configured is .None { return }
+        let name = configured ?? ":99"
+        let opened = vessel_agent.open_display(name, 640, 480)
+        if opened is .None {
+            assert false
+            return
+        }
+        let display = opened ?? vessel_agent.open_display(":0", 1, 1) ?? {
+            assert false
+            return
+        }
+        let shot = display.capture()
+        if shot is .Some(img) {
+            assert img.width == 640
+            assert img.height == 480
+            assert img.pixels.len() == 640 * 480
+        } else {
+            assert false
+        }
+        display.pointer_move(100, 120)
+        display.button(1, true)
+        display.button(1, false)
+        display.key(97, true)
+        display.key(97, false)
+        display.text("ok")
+        display.scroll(-1)
+        display.flush()
+        display.close()
+    }
+}

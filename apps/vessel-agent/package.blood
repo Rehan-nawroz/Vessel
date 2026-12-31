@@ -1,0 +1,28 @@
+Package {
+    name: "vessel-agent"
+    version: "0.1.0"
+    entry: "vessel_agent.main"
+    deps: [
+        Dep { name: "vessel-wire" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "XOpenDisplay",
+            "XCloseDisplay",
+            "XDefaultRootWindow",
+            "XGetImage",
+            "XDestroyImage",
+            "XKeysymToKeycode",
+            "XTestFakeMotionEvent",
+            "XTestFakeButtonEvent",
+            "XTestFakeKeyEvent",
+            "XFlush",
+            "XSync",
+            "XResizeWindow",
+            "fcntl",
+        ]
+        linux: Link {
+            libs: ["X11", "Xtst"]
+        }
+    }
+}
