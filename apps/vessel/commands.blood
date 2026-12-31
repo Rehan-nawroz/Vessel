@@ -1,6 +1,6 @@
 namespace vessel
 
-pub fn dispatch(parsed: Result<Command, vessel.core.VesselError>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } {
+pub fn dispatch(parsed: Result<Command, vessel.core.VesselError>, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, ui.WindowHost } {
     match parsed {
         .Ok(cmd) => run_command(cmd, home),
         .Err(e) => {
@@ -10,7 +10,7 @@ pub fn dispatch(parsed: Result<Command, vessel.core.VesselError>, home: str) -> 
     }
 }
 
-pub fn run_command(cmd: Command, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } {
+pub fn run_command(cmd: Command, home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, ui.WindowHost } {
     let result: Result<(), vessel.core.VesselError> = try execute(cmd, home)
     match result {
         .Ok(_) => 0,
@@ -21,7 +21,7 @@ pub fn run_command(cmd: Command, home: str) -> u8 needs { std.sys.Fs, std.sys.St
     }
 }
 
-priv fn execute(cmd: Command, home: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+priv fn execute(cmd: Command, home: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, ui.WindowHost } fails { vessel.core.VesselError } {
     match cmd {
         .Help => say(help_text())?,
         .Version => say("vessel $VERSION\n")?,
@@ -33,9 +33,14 @@ priv fn execute(cmd: Command, home: str) -> () needs { std.sys.Fs, std.sys.Stdio
         .Add { box, source, as_name } => cmd_add(home, box, source, as_name)?,
         .Remove { box, software } => cmd_remove(home, box, software)?,
         .Destroy { box, yes } => cmd_destroy(home, box, yes)?,
-        .Run { box, software, no_ui, keep, accel } => cmd_run(home, box, software, no_ui, keep, accel)?,
+        .Run { box, software, no_ui, keep, accel, debug_frames, duration_secs, hostfwd, share, gpu, audio } => cmd_run(home, box, software, no_ui, keep, accel, debug_frames, duration_secs, hostfwd, share, gpu, audio)?,
+        .Provision { box } => cmd_provision(home, box)?,
         .Stop { box } => cmd_stop(home, box)?,
         .Status { box } => cmd_status(home, box)?,
+        .Snapshot { box, name } => cmd_snapshot(home, box, name)?,
+        .Snapshots { box } => cmd_snapshots(home, box)?,
+        .Restore { box, name } => cmd_restore(home, box, name)?,
+        .Image { profile, accel, force } => cmd_image(home, profile, accel, force)?,
     }
 }
 
@@ -120,15 +125,14 @@ priv fn cmd_doctor(home: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.P
     let kvm = if info.kvm_available { "yes" } else { "no" }
     say("  host:    ${vessel.hypervisor.HostOs.id(info.host_os)} (default accel: ${vessel.hypervisor.Accel.id(info.default_accel)}, kvm: $kvm)\n")?
     let base = vessel.core.base_image_path(home, .LinuxMin)
-    let base_ok = std.sys.Fs.exists(base) catch { std.sys.IoError { .. } => false }
-    if base_ok {
-        say("  image:   linux-min base present at $base\n")?
+    if vessel.image.base_ready(home, .LinuxMin) {
+        say("  image:   linux-min base cached at $base\n")?
     } else {
-        say("  image:   linux-min base not cached yet (provisioning lands in Phase 4)\n")?
+        say("  image:   linux-min base not cached yet (run `vessel image` or the first `vessel run` to provision it)\n")?
     }
 }
 
-priv fn cmd_init(home: str, name: str, profile: vessel.core.Profile, cpus: u32, memory_mb: u32, disk_gb: u32) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { vessel.core.VesselError } {
+priv fn cmd_init(home: str, name: str, profile: vessel.core.Profile, cpus: u32, memory_mb: u32, disk_gb: u32) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
     let spec = vessel.core.BoxSpec {
         name: name.clone()
         profile
@@ -139,6 +143,12 @@ priv fn cmd_init(home: str, name: str, profile: vessel.core.Profile, cpus: u32, 
     }
     vessel.core.create(home, spec)?
     say("created box '$name' (${vessel.core.Profile.id(profile)}, $cpus cpus, $memory_mb MB, $disk_gb GB disk)\n")?
+    if vessel.image.base_ready(home, profile) {
+        let _ = vessel.image.ensure_overlay(home, name, profile)?
+        say("disk overlay ready: ${vessel.core.disk_path(home, name)}\n")?
+    } else if vessel.image.spec_for(profile) is .Some(_) {
+        say("note: ${vessel.core.Profile.id(profile)} base image is not cached yet; the first `vessel run` (or `vessel image`) downloads and provisions it\n")?
+    }
     say("next: vessel add $name <recipe>   (list them with `vessel recipes`)\n")?
 }
 
@@ -261,39 +271,171 @@ priv fn cmd_destroy(home: str, box_name: str, yes: bool) -> () needs { std.sys.F
     say("destroyed box '$box_name'\n")?
 }
 
-priv fn cmd_run(home: str, box_name: str, software: str, no_ui: bool, keep: bool, accel_text: Option<str>) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
-    let _ = no_ui
-    let spec = vessel.core.load(home, box_name)?
-    let sw = vessel.core.find_software(spec, software)
-    if sw is .None {
-        fail .NotFound { what: "software '$software' in box '$box_name' (add it with: vessel add $box_name $software)" }
+priv fn chan_fail(e: vessel.channel.ChannelError) -> vessel.core.VesselError {
+    vessel.core.VesselError.Channel { message: vessel.channel.ChannelError.message(e) }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+priv fn install_message(sw: vessel.core.SoftwareSpec) -> vessel.wire.InstallApp {
+    let r = sw.recipe
+    let fetches = Vec.new<vessel.wire.InstallFetch>()
+    for f in r.fetch {
+        fetches.push(vessel.wire.InstallFetch { url: f.url.clone(), file: f.file.clone(), executable: f.executable })
+    }
+    vessel.wire.InstallApp {
+        software: sw.name.clone()
+        runtime: vessel.core.Runtime.code(r.runtime)
+        packages: r.packages.clone()
+        fetch: fetches
+        install: r.install.clone()
+    }
+}
+
+priv fn start_app_message(sw: vessel.core.SoftwareSpec, session: u32) -> vessel.wire.StartApp {
+    let r = sw.recipe
+    let env = Vec.new<vessel.wire.EnvPair>()
+    for e in r.env {
+        env.push(vessel.wire.EnvPair { key: e.key.clone(), value: e.value.clone() })
+    }
+    let title = if r.title.len() > 0 { r.title.clone() } else { sw.name.clone() }
+    vessel.wire.StartApp {
+        session
+        argv: r.run.clone()
+        env
+        width: r.width
+        height: r.height
+        title
+    }
+}
+
+/// Sends `InstallApp` for one software and streams progress until `Installed`.
+priv fn install_in_guest(mut conn: vessel.channel.Conn, sw: vessel.core.SoftwareSpec, timeout_ms: u64) -> Result<bool, vessel.core.VesselError> needs { std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    vessel.channel.Conn.send_json(mut conn, .InstallApp, 0, install_message(sw)) catch {
+        e => return .Err(chan_fail(e)),
+    }
+    let deadline = now_ms() + timeout_ms.to_i64()
+    loop {
+        let remaining = deadline - now_ms()
+        if remaining <= 0 {
+            return .Err(.Channel { message: "timed out waiting for the guest to install '${sw.name}'" })
+        }
+        let frame = vessel.channel.Conn.recv_within(mut conn, remaining.to_u64()) catch {
+            e => return .Err(chan_fail(e)),
+        }
+        match frame.kind {
+            .InstallProgress => match vessel.wire.from_json<vessel.wire.InstallProgress>(frame.payload.view_of()) {
+                .Ok(m) => say("  install: ${m.line}\n") catch { e => return .Err(e) },
+                .Err(_) => (),
+            },
+            .Installed => match vessel.wire.from_json<vessel.wire.Installed>(frame.payload.view_of()) {
+                .Ok(m) => {
+                    if m.ok {
+                        say("installed '${m.software}'\n") catch { e => return .Err(e) }
+                        return .Ok(true)
+                    }
+                    let detail = if m.message.len() > 0 { ": ${m.message}" } else { "" }
+                    say("install of '${m.software}' failed$detail\n") catch { e => return .Err(e) }
+                    return .Ok(false)
+                }
+                .Err(_) => return .Ok(false),
+            },
+            .Error => match vessel.wire.from_json<vessel.wire.ErrorMsg>(frame.payload.view_of()) {
+                .Ok(m) => return .Err(.Protocol { message: "guest error: ${m.message}" }),
+                .Err(_) => (),
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn cmd_image(home: str, profile_text: Option<str>, accel_text: Option<str>, force: bool) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    let profile = if profile_text is .Some(t) {
+        vessel.core.Profile.parse(t) ?? .LinuxMin
+    } else {
+        vessel.core.Profile.LinuxMin
     }
     let accel = if accel_text is .Some(t) {
         vessel.hypervisor.Accel.parse(t) ?? .Auto
     } else {
         vessel.hypervisor.Accel.Auto
     }
-    let listener = vessel.channel.listen() catch {
-        e => fail .Channel { message: vessel.channel.ChannelError.message(e) },
+    if vessel.image.spec_for(profile) is .None {
+        fail .Unsupported { message: "profile ${vessel.core.Profile.id(profile)} has no downloadable base image (windows-min uses a user-supplied image)" }
     }
-    defer listener.close()
-    let channel_port = vessel.channel.Listener.port(listener)
+    if force {
+        let base = vessel.core.base_image_path(home, profile)
+        let have = std.sys.Fs.exists(base) catch { std.sys.IoError { .. } => false }
+        if have {
+            std.sys.Fs.remove(base) catch { e => fail .Io { path: base.clone(), message: "$e" } }
+        }
+        say("removed cached ${vessel.core.Profile.id(profile)} base image\n")?
+    }
+    say("ensuring ${vessel.core.Profile.id(profile)} base image (first run downloads Ubuntu 24.04 minimal and provisions it; under TCG this can take several minutes)\n")?
+    let outcome = vessel.image.ensure_base(home, profile, accel)?
+    let base = vessel.core.base_image_path(home, profile)
+    match outcome {
+        .Cached => say("base image cached at $base\n")?,
+        .Provisioned => say("provisioned base image at $base\n")?,
+    }
+}
+
+priv fn cmd_run(home: str, box_name: str, software: str, no_ui: bool, keep: bool, accel_text: Option<str>, debug_frames: bool, duration_secs: u64, hostfwd: Option<str>, share: Option<str>, gpu: bool, audio: bool) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env, ui.WindowHost } fails { vessel.core.VesselError } {
+    let spec = vessel.core.load(home, box_name)?
+    let sw_opt = vessel.core.find_software(spec, software)
+    if sw_opt is .None {
+        fail .NotFound { what: "software '$software' in box '$box_name' (add it with: vessel add $box_name $software)" }
+    }
+    let sw = sw_opt ?? fail .NotFound { what: "software '$software' in box '$box_name'" }
+    let accel = if accel_text is .Some(t) {
+        vessel.hypervisor.Accel.parse(t) ?? .Auto
+    } else {
+        vessel.hypervisor.Accel.Auto
+    }
     let disk_path = vessel.core.disk_path(home, box_name)
     let disk_ok = std.sys.Fs.exists(disk_path) catch { std.sys.IoError { .. } => false }
+    if !disk_ok && vessel.image.spec_for(spec.profile) is .Some(_) {
+        say("ensuring ${vessel.core.Profile.id(spec.profile)} base image (first run downloads Ubuntu 24.04 minimal and provisions it; under TCG this can take several minutes)\n")?
+        let outcome = vessel.image.ensure_base(home, spec.profile, accel)?
+        match outcome {
+            .Provisioned => say("provisioned base image at ${vessel.core.base_image_path(home, spec.profile)}\n")?,
+            .Cached => (),
+        }
+        let created = vessel.image.ensure_overlay(home, box_name, spec.profile)?
+        if created {
+            say("created disk overlay $disk_path\n")?
+        }
+    }
+    let disk_ok2 = std.sys.Fs.exists(disk_path) catch { std.sys.IoError { .. } => false }
     let kernel_path = vessel.core.base_kernel_path(home, spec.profile)
     let initrd_path = vessel.core.base_initrd_path(home, spec.profile)
     let kernel_ok = std.sys.Fs.exists(kernel_path) catch { std.sys.IoError { .. } => false }
     let initrd_ok = std.sys.Fs.exists(initrd_path) catch { std.sys.IoError { .. } => false }
-    let direct = !disk_ok && kernel_ok && initrd_ok
-    let media = if disk_ok {
+    let direct = !disk_ok2 && kernel_ok && initrd_ok
+    let media = if disk_ok2 {
         vessel.hypervisor.BootMedia { disk: disk_path }
     } else if direct {
         vessel.hypervisor.BootMedia { kernel: kernel_path, initrd: initrd_path, append: "console=ttyS0 rdinit=/vessel-init quiet" }
     } else {
         vessel.hypervisor.BootMedia {}
     }
-    let vm = vessel.hypervisor.start(home, spec, accel, channel_port, media)?
-    if !disk_ok && !direct {
+    let listener = vessel.channel.listen() catch {
+        e => fail .Channel { message: vessel.channel.ChannelError.message(e) },
+    }
+    defer listener.close()
+    let channel_port = vessel.channel.Listener.port(listener)
+    let hostfwd_text = if hostfwd is .Some(v) { v.clone() } else { "" }
+    let share_text = if share is .Some(v) { v.clone() } else { "" }
+    let run_opts = vessel.hypervisor.RunOptions {
+        hostfwd: hostfwd_text,
+        share: share_text,
+        gpu,
+        audio,
+    }
+    let vm = vessel.hypervisor.start_with(home, spec, accel, channel_port, media, run_opts)?
+    if !disk_ok2 && !direct {
         say("note: box '$box_name' has no base image yet; started an empty headless VM\n")?
     }
     say("box '$box_name' running: pid ${vm.pid}, accel ${vessel.hypervisor.Accel.id(vm.accel)}, qmp 127.0.0.1:${vm.qmp_port}, channel 127.0.0.1:${vm.channel_port}\n")?
@@ -305,18 +447,122 @@ priv fn cmd_run(home: str, box_name: str, software: str, no_ui: bool, keep: bool
     }
     defer conn.close()
     say("channel connected (QEMU chardev is attached)\n")?
-    let greeted: Result<vessel.wire.Ready, str> = if disk_ok || direct {
-        greet_agent(mut conn, 60000)
+    let greeted: Result<vessel.wire.Ready, str> = if disk_ok2 || direct {
+        greet_agent(mut conn, 180000)
     } else {
         .Err("the box has no bootable image yet (no disk and no kernel/initramfs)")
     }
+    let mut_ready = false
     match greeted {
-        .Ok(ready) => say("agent ready: ${ready.agent} on ${ready.os} (protocol ${ready.proto}); ping 42 -> pong 42\n")?,
+        .Ok(ready) => {
+            say("agent ready: ${ready.agent} on ${ready.os} (protocol ${ready.proto}); ping 42 -> pong 42\n")?
+            mut_ready = true
+        },
         .Err(e) => say("warning: no answer from the guest agent: $e (serial console: ${vessel.hypervisor.run_paths(home, box_name).console})\n")?,
+    }
+    let mut_session: u32 = 0
+    let mut_started = false
+    let frames: u32 = 0
+    if mut_ready {
+        if !sw.installed {
+            let inst = install_in_guest(mut conn, sw, 1800000)
+            match inst {
+                .Ok(ok) => {
+                    if ok {
+                        let fresh = vessel.core.load(home, box_name)?
+                        vessel.core.mark_installed(mut fresh, sw.name, true)?
+                        vessel.core.save(home, fresh)?
+                    }
+                },
+                .Err(e) => say("warning: install failed: ${vessel.core.VesselError.message(e)}\n")?,
+            }
+        }
+        vessel.channel.Conn.send_json(mut conn, .StartApp, 1, start_app_message(sw, 1)) catch {
+            e => say("warning: cannot send StartApp: ${vessel.channel.ChannelError.message(e)}\n")?,
+        }
+        let headless = no_ui
+        if !no_ui {
+            let shot = std.sys.Env.var("VESSEL_VIEWER_SCREENSHOT") ?? ""
+            let viewer_cfg = vessel.viewer.ViewerConfig {
+                title: "vessel - $box_name",
+                debug_frames,
+                duration_secs,
+                win_w: 800.0,
+                win_h: 600.0,
+                screenshot: shot,
+            }
+            let vout = vessel.viewer.run(mut conn, viewer_cfg)
+            if vout.open_failed {
+                say("warning: the viewer window could not be opened; running headless for now\n")?
+                headless = true
+            } else {
+                mut_started = vout.app_started
+                if vout.app_started { mut_session = 1u32 }
+                frames = vout.frames.to_u32()
+                if vout.window_closed { say("viewer window closed\n")? }
+                if vout.timed_out { say("viewing time elapsed\n")? }
+            }
+        }
+        if headless {
+            let effective = if duration_secs == 0u64 { 6u64 } else { duration_secs }
+            let deadline = now_ms() + effective.to_i64() * 1000
+            let mut_alive = true
+            while mut_alive {
+                let remaining = deadline - now_ms()
+                if remaining <= 0 { break }
+                let frame = vessel.channel.Conn.recv_within(mut conn, remaining.to_u64()) catch {
+                    vessel.channel.ChannelError.Timeout { .. } => break,
+                    e => {
+                        say("warning: channel closed: ${vessel.channel.ChannelError.message(e)}\n")?
+                        break
+                    },
+                }
+                match frame.kind {
+                    .AppStarted => match vessel.wire.from_json<vessel.wire.AppStarted>(frame.payload.view_of()) {
+                        .Ok(m) => {
+                            mut_session = m.session
+                            mut_started = true
+                            say("app started: pid ${m.pid}, ${m.width}x${m.height}, '${m.title}'\n")?
+                        },
+                        .Err(e) => say("warning: bad AppStarted: ${vessel.wire.WireError.message(e)}\n")?,
+                    },
+                    .Frame => {
+                        frames += 1
+                        if debug_frames {
+                            match vessel.wire.decode_frame_packet(frame.payload.view_of()) {
+                                .Ok(p) => say("frame #$frames: ${p.width}x${p.height} tile (${p.x},${p.y}) ${p.w}x${p.h} enc ${p.encoding} ${p.pixels.len()} bytes\n")?,
+                                .Err(e) => say("frame #$frames: malformed (${vessel.wire.WireError.message(e)})\n")?,
+                            }
+                        }
+                    },
+                    .AppExited => match vessel.wire.from_json<vessel.wire.AppExited>(frame.payload.view_of()) {
+                        .Ok(m) => {
+                            say("app exited with code ${m.code}\n")?
+                            mut_alive = false
+                        },
+                        .Err(_) => mut_alive = false,
+                    },
+                    .Error => match vessel.wire.from_json<vessel.wire.ErrorMsg>(frame.payload.view_of()) {
+                        .Ok(m) => say("guest error: ${m.message}\n")?,
+                        .Err(_) => (),
+                    },
+                    _ => (),
+                }
+            }
+        }
+        say("session summary: app_started=$mut_started frames=$frames\n")?
     }
     if keep {
         say("leaving box running (--keep); stop it with: vessel stop $box_name\n")?
         return
+    }
+    if mut_session > 0 {
+        vessel.channel.Conn.send_json(mut conn, .StopApp, 0, vessel.wire.StopApp { session: mut_session }) catch {
+            e => {
+                let _ = e
+                ()
+            },
+        }
     }
     vessel.channel.Conn.send(mut conn, .Shutdown, 0, Vec.new()) catch {
         e => {
@@ -329,6 +575,109 @@ priv fn cmd_run(home: str, box_name: str, software: str, no_ui: bool, keep: bool
         .Stopped => say("stopped box '$box_name'\n")?,
         .NotRunning => say("box '$box_name' had already stopped\n")?,
     }
+}
+
+priv fn cmd_snapshot(home: str, box_name: str, name: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    let _ = vessel.core.load(home, box_name)?
+    let out = vessel.hypervisor.snapshot(home, box_name, name)?
+    if out.trim().len > 0u64 { say("${out.trim()}\n")? }
+    say("snapshot '$name' saved for box '$box_name'\n")?
+}
+
+priv fn cmd_restore(home: str, box_name: str, name: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { vessel.core.VesselError } {
+    let _ = vessel.core.load(home, box_name)?
+    let out = vessel.hypervisor.restore(home, box_name, name)?
+    if out.trim().len > 0u64 { say("${out.trim()}\n")? }
+    say("snapshot '$name' restored for box '$box_name'\n")?
+}
+
+priv fn cmd_snapshots(home: str, box_name: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let _ = vessel.core.load(home, box_name)?
+    let text = vessel.hypervisor.list_snapshots(home, box_name)?
+    say("${text.trim()}\n")?
+}
+
+priv fn cmd_provision(home: str, box_name: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Env } fails { vessel.core.VesselError } {
+    let spec = vessel.core.load(home, box_name)?
+    let pending: u64 = 0
+    for item in spec.software {
+        if !item.installed { pending += 1 }
+    }
+    if pending == 0 {
+        say("box '$box_name' already has every added software installed\n")?
+        return
+    }
+    let disk_path = vessel.core.disk_path(home, box_name)
+    let disk_ok = std.sys.Fs.exists(disk_path) catch { std.sys.IoError { .. } => false }
+    if !disk_ok && vessel.image.spec_for(spec.profile) is .Some(_) {
+        say("ensuring ${vessel.core.Profile.id(spec.profile)} base image (first run downloads Ubuntu 24.04 minimal and provisions it)\n")?
+        let outcome = vessel.image.ensure_base(home, spec.profile, .Auto)?
+        match outcome {
+            .Provisioned => say("provisioned base image\n")?,
+            .Cached => (),
+        }
+        let _ = vessel.image.ensure_overlay(home, box_name, spec.profile)?
+    }
+    let disk_ok2 = std.sys.Fs.exists(disk_path) catch { std.sys.IoError { .. } => false }
+    if !disk_ok2 {
+        fail .NotFound { what: "bootable image for box '$box_name' (no disk overlay and no kernel/initramfs)" }
+    }
+    let listener = vessel.channel.listen() catch {
+        e => fail .Channel { message: vessel.channel.ChannelError.message(e) },
+    }
+    defer listener.close()
+    let channel_port = vessel.channel.Listener.port(listener)
+    let vm = vessel.hypervisor.start(home, spec, .Auto, channel_port, vessel.hypervisor.BootMedia { disk: disk_path })?
+    say("box '$box_name' booted headless: pid ${vm.pid}, qmp 127.0.0.1:${vm.qmp_port}\n")?
+    let conn = vessel.channel.Listener.accept(listener, 5000) catch {
+        e => {
+            let _ = vessel.hypervisor.stop(home, box_name, 5000)
+            fail .Channel { message: vessel.channel.ChannelError.message(e) }
+        },
+    }
+    defer conn.close()
+    let greeted = greet_agent(mut conn, 180000)
+    match greeted {
+        .Ok(ready) => say("agent ready: ${ready.agent} on ${ready.os} (protocol ${ready.proto})\n")?,
+        .Err(e) => {
+            let _ = vessel.hypervisor.stop(home, box_name, 5000)
+            fail .Channel { message: "no answer from the guest agent: $e" }
+        },
+    }
+    let mut_failed = false
+    for i in 0..spec.software.len() {
+        let item = spec.software[i]
+        if !item.installed {
+            say("installing '${item.name}'...\n")?
+            let res = install_in_guest(mut conn, item, 1800000)
+            match res {
+                .Ok(ok) => {
+                    if ok {
+                        let fresh = vessel.core.load(home, box_name)?
+                        vessel.core.mark_installed(mut fresh, item.name, true)?
+                        vessel.core.save(home, fresh)?
+                    } else {
+                        mut_failed = true
+                    }
+                },
+                .Err(e) => {
+                    say("warning: ${vessel.core.VesselError.message(e)}\n")?
+                    mut_failed = true
+                },
+            }
+        }
+    }
+    vessel.channel.Conn.send(mut conn, .Shutdown, 0, Vec.new()) catch {
+        e => {
+            let _ = e
+            ()
+        },
+    }
+    let _ = vessel.hypervisor.stop(home, box_name, 5000)
+    if mut_failed {
+        fail .Hypervisor { message: "one or more installs failed in box '$box_name'" }
+    }
+    say("provisioned box '$box_name'\n")?
 }
 
 /// Waits for the guest agent's `Ready`, greets it with `Hello`, and checks a
