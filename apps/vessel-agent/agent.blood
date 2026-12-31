@@ -30,17 +30,36 @@ pub fn os_name() -> str needs { std.sys.Fs } {
     "linux"
 }
 
-priv fn open_port(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
-    loop (waited: u64 = 0) {
-        let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWrite)
-        match move opened {
-            .Some(fd) => return .Some(fd),
-            .None => {
-                if waited >= 60000 { return .None }
-                std.time.sleep(std.time.millis(100))
-                continue(waited + 100)
+/// Finds the virtio-serial port node: the configured path first, then the kernel's
+/// `/dev/vport<dev>p<port>` device when the `/dev/virtio-ports/<name>` udev symlink
+/// has not been created yet (minimal images without udev).
+pub fn find_port(configured: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(configured) catch { std.sys.IoError { .. } => false }
+    if exists { return .Some(configured.clone()) }
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/dev")
+    if entries is .Some(list) {
+        for e in list {
+            if e.name.starts_with("vport") {
+                return .Some("/dev/${e.name}")
             }
         }
+    }
+    .None
+}
+
+priv fn open_port(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    loop (waited: u64 = 0) {
+        let resolved = find_port(path)
+        if resolved is .Some(candidate) {
+            let opened: Option<std.os.Fd> = try std.sys.Fs.open(candidate, .ReadWrite)
+            match move opened {
+                .Some(fd) => return .Some(fd),
+                .None => (),
+            }
+        }
+        if waited >= 60000 { return .None }
+        std.time.sleep(std.time.millis(100))
+        continue(waited + 100)
     }
 }
 
