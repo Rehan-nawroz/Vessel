@@ -36,7 +36,7 @@ pub fn send_json<T: std.Json>(port: std.os.Fd, seq: u32, kind: vessel.wire.Kind,
 }
 
 pub fn send_frame_packet(port: std.os.Fd, seq: u32, session: u32, packet: vessel.wire.FramePacket) -> bool needs { std.sys.Fs } {
-    let encoded = vessel.wire.encode_frame_packet(packet)
+    let encoded = vessel.wire.encode_frame_packet_best(packet)
     match encoded {
         .Ok(payload) => send_frame(port, seq, .Frame, session, move payload),
         .Err(_) => false,
