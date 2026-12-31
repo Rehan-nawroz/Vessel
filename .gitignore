@@ -1,0 +1,8 @@
+/dist/
+/target/
+/.vessel/
+*.exe
+*.pdb
+*.log
+AGENTS.md
+/docs
