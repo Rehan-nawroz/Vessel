@@ -1,0 +1,42 @@
+namespace vessel_ui
+
+test "dashboard lists boxes and software rows" {
+    provide { std.sys.MemFs } {
+        let spec = vessel.core.BoxSpec {
+            name: "demo",
+            software: [
+                vessel.core.SoftwareSpec { name: "xterm", installed: true, recipe: vessel.core.Recipe { id: "xterm", title: "XTerm", runtime: .Apt, packages: ["xterm"], run: ["xterm"] } },
+                vessel.core.SoftwareSpec { name: "gimp", installed: false, recipe: vessel.core.Recipe { id: "gimp", title: "GIMP", runtime: .Apt, packages: ["gimp"], run: ["gimp"] } },
+            ],
+        }
+        vessel.core.create("/vh", spec)?
+        let empty = vessel.core.BoxSpec { name: "bare" }
+        vessel.core.create("/vh", empty)?
+        let s = Dashboard { home: "/vh" }
+        reload(mut s)
+        assert s.rows.len() == 3u64
+        let seen_xterm = false
+        let seen_gimp = false
+        let seen_bare = false
+        for r in s.rows {
+            if r.box_name == "demo" && r.software == "xterm" {
+                assert r.installed
+                seen_xterm = true
+            }
+            if r.box_name == "demo" && r.software == "gimp" {
+                assert !r.installed
+                seen_gimp = true
+            }
+            if r.box_name == "bare" && r.software == "" {
+                seen_bare = true
+            }
+        }
+        assert seen_xterm
+        assert seen_gimp
+        assert seen_bare
+        let w = ui.Scene.open<Msg>(64u64, 560.0, 420.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
+        assert w.node_count() > 0u64
+    }
+}
