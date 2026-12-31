@@ -1,0 +1,138 @@
+namespace vessel.channel.tests
+
+test "listener accepts a loopback connection and exchanges frames" {
+    provide { std.sys.Host } {
+        let listener = vessel.channel.listen()?
+        defer listener.close()
+        let port = vessel.channel.Listener.port(listener)
+        assert port > 0
+
+        let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let conn = vessel.channel.Listener.accept(listener, 2000)?
+        defer conn.close()
+
+        let hello = vessel.wire.encode(vessel.wire.Frame { kind: .Hello, seq: 1, session: 0, payload: vessel.wire.json_bytes(vessel.wire.Hello {}) })
+        std.sys.Net.send(client_fd, hello.view_of())?
+
+        let f = conn.recv()?
+        assert f.kind == .Hello
+        assert f.seq == 1
+        assert f.session == 0
+        let h = vessel.wire.from_json<vessel.wire.Hello>(f.payload.view_of())?
+        assert h.proto == 1
+
+        conn.send_json(.Pong, 0, vessel.wire.Pong { nonce: 5 })?
+
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv(client_fd, mut into)?
+        assert n > 0
+        let reply = vessel.wire.decode(into.view_of())?
+        assert reply.kind == .Pong
+        assert reply.seq == 0
+        let pong = vessel.wire.from_json<vessel.wire.Pong>(reply.payload.view_of())?
+        assert pong.nonce == 5
+
+    }
+}
+
+test "accept times out when nothing connects" {
+    provide { std.sys.Host } {
+        let listener = vessel.channel.listen()?
+        defer listener.close()
+        let result = try vessel.channel.Listener.accept(listener, 80)
+        match result {
+            .Ok(conn) => {
+                conn.close()
+                assert false
+            }
+            .Err(.Timeout { .. }) => ()
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "recv reports closed when the peer disconnects" {
+    provide { std.sys.Host } {
+        let listener = vessel.channel.listen()?
+        defer listener.close()
+        let port = vessel.channel.Listener.port(listener)
+        let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let conn = vessel.channel.Listener.accept(listener, 2000)?
+        defer conn.close()
+        std.sys.Net.shutdown_write(client_fd)?
+        let result = try conn.recv()
+        assert result.is_err()
+        match result {
+            .Err(.Closed) => ()
+            _ => assert false
+        }
+    }
+}
+
+test "many frames stream over one connection" {
+    provide { std.sys.Host } {
+        let listener = vessel.channel.listen()?
+        defer listener.close()
+        let port = vessel.channel.Listener.port(listener)
+        let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let conn = vessel.channel.Listener.accept(listener, 2000)?
+        defer conn.close()
+
+        for i in 0..5 {
+            let frame = vessel.wire.encode(vessel.wire.Frame { kind: .Ping, seq: i.to_u32(), session: 0, payload: vessel.wire.json_bytes(vessel.wire.Ping { nonce: i }) })
+            std.sys.Net.send(client_fd, frame.view_of())?
+        }
+        for i in 0..5 {
+            let f = conn.recv()?
+            assert f.kind == .Ping
+            assert f.seq == i.to_u32()
+            let ping = vessel.wire.from_json<vessel.wire.Ping>(f.payload.view_of())?
+            assert ping.nonce == i
+            conn.send_json(.Pong, 0, vessel.wire.Pong { nonce: ping.nonce })?
+        }
+
+        let into = std.bytes.Bytes.new()
+        let reader = vessel.wire.Reader.new()
+        let seen: u64 = 0
+        while seen < 5 {
+            let n = std.sys.Net.recv(client_fd, mut into)?
+            assert n > 0
+            vessel.wire.Reader.push(mut reader, into.view_of())
+            into.clear()
+            loop {
+                let next = vessel.wire.Reader.next(mut reader)?
+                if next is .None { break }
+                seen += 1
+            }
+        }
+        assert seen == 5
+    }
+}
+
+test "recv_within times out without data and then reads a late frame" {
+    provide { std.sys.Host } {
+        let listener = vessel.channel.listen()?
+        defer listener.close()
+        let port = vessel.channel.Listener.port(listener)
+        let client_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let conn = vessel.channel.Listener.accept(listener, 2000)?
+        defer conn.close()
+
+        let early = try conn.recv_within(60)
+        match early {
+            .Err(.Timeout { .. }) => ()
+            _ => assert false
+        }
+
+        let frame = vessel.wire.encode(vessel.wire.Frame { kind: .Ready, seq: 0, session: 0, payload: vessel.wire.json_bytes(vessel.wire.Ready { agent: "0.1.0", os: "linux" }) })
+        std.sys.Net.send(client_fd, frame.view_of())?
+        let ready = conn.recv_json_within<vessel.wire.Ready>(.Ready, 2000)?
+        assert ready.agent == "0.1.0"
+        assert ready.os == "linux"
+        assert ready.proto == 1
+    }
+}

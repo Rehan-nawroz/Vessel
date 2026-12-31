@@ -1,0 +1,165 @@
+namespace vessel.channel
+
+// Host side of the box connection. The CLI binds a loopback listener on port 0;
+// QEMU's virtio-serial chardev dials it; the guest agent's frames arrive on the
+// accepted connection. One connection multiplexes every app session by `session`.
+@derive(Eq, Show)
+pub enum ChannelError {
+    Io { message: str },
+    Timeout { what: str },
+    Protocol { message: str },
+    Closed,
+}
+
+pub fn ChannelError.message(e: ChannelError) -> str {
+    match e {
+        .Io { message } => "io error: $message",
+        .Timeout { what } => "timed out $what",
+        .Protocol { message } => "protocol error: $message",
+        .Closed => "the box closed the channel",
+    }
+}
+
+pub struct Listener {
+    fd: std.os.Fd
+    port: u16
+}
+
+pub struct Conn {
+    fd: std.os.Fd
+    reader: vessel.wire.Reader
+    seq: u32
+}
+
+/// Binds a loopback TCP listener on an ephemeral port. The port is what QEMU's
+/// channel chardev dials (`host=127.0.0.1,port=<port>`).
+pub fn listen() -> Listener needs { std.sys.Net } fails { ChannelError } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => fail .Io { message: "$e" },
+    }
+    let port = std.sys.Net.local_port(fd) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { message: "$e" }
+        },
+    }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { message: "$e" }
+        },
+    }
+    Listener { fd, port }
+}
+
+pub fn Listener.port(l: Listener) -> u16 {
+    l.port
+}
+
+/// Waits up to `timeout_ms` for QEMU's chardev to connect.
+pub fn Listener.accept(l: Listener, timeout_ms: u64) -> Conn needs { std.sys.Net, std.sys.Clock } fails { ChannelError } {
+    loop (waited: u64 = 0) {
+        let pending: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(l.fd)
+        match move pending {
+            .Some(fd) => return Conn { fd, reader: vessel.wire.Reader.new(), seq: 0 },
+            .None => {
+                if waited >= timeout_ms {
+                    fail .Timeout { what: "waiting for the box channel" }
+                }
+                std.time.sleep(std.time.millis(25))
+                continue(waited + 25)
+            }
+        }
+    }
+}
+
+pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
+    let Listener { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends one framed message. `seq` increments per connection.
+pub fn Conn.send(mut c: Conn, kind: vessel.wire.Kind, session: u32, move payload: Vec<u8>) -> () needs { std.sys.Net } fails { ChannelError } {
+    let seq = c.seq
+    c.seq += 1
+    let bytes = vessel.wire.encode(vessel.wire.Frame { kind, seq, session, payload })
+    std.sys.Net.send(c.fd, bytes.view_of()) catch {
+        e => fail .Io { message: "$e" },
+    }
+}
+
+pub fn Conn.send_json<T: std.Json>(mut c: Conn, kind: vessel.wire.Kind, session: u32, msg: T) -> () needs { std.sys.Net } fails { ChannelError } {
+    let payload = vessel.wire.json_bytes(msg)
+    c.send(kind, session, move payload)?
+}
+
+/// Blocking read of the next complete frame. Fails `.Closed` on EOF.
+pub fn Conn.recv(mut c: Conn) -> vessel.wire.Frame needs { std.sys.Net } fails { ChannelError } {
+    loop {
+        let next = vessel.wire.Reader.next(mut c.reader) catch {
+            e => fail .Protocol { message: vessel.wire.WireError.message(e) },
+        }
+        if next is .Some(f) { return f }
+        let into = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv(c.fd, mut into) catch {
+            e => fail .Io { message: "$e" },
+        }
+        if n == 0 { fail .Closed }
+        vessel.wire.Reader.push(mut c.reader, into.view_of())
+    }
+}
+
+/// Reads the next frame, waiting at most `timeout_ms` for the guest to send bytes.
+/// Used by the host to wait for the agent's `Ready` without hanging on a box that
+/// never boots an agent.
+pub fn Conn.recv_within(mut c: Conn, timeout_ms: u64) -> vessel.wire.Frame needs { std.sys.Net, std.sys.Clock } fails { ChannelError } {
+    loop (waited: u64 = 0) {
+        let next = vessel.wire.Reader.next(mut c.reader) catch {
+            e => fail .Protocol { message: vessel.wire.WireError.message(e) },
+        }
+        if next is .Some(f) { return f }
+        let readable = std.sys.Net.readable(c.fd) catch {
+            e => fail .Io { message: "$e" },
+        }
+        if readable > 0 {
+            let into = std.bytes.Bytes.new()
+            let n = std.sys.Net.recv(c.fd, mut into) catch {
+                e => fail .Io { message: "$e" },
+            }
+            if n == 0 { fail .Closed }
+            vessel.wire.Reader.push(mut c.reader, into.view_of())
+            continue(waited)
+        }
+        if waited >= timeout_ms {
+            fail .Timeout { what: "for a frame from the box" }
+        }
+        std.time.sleep(std.time.millis(20))
+        continue(waited + 20)
+    }
+}
+
+pub fn Conn.recv_json_within<T: std.Json>(mut c: Conn, expect: vessel.wire.Kind, timeout_ms: u64) -> T needs { std.sys.Net, std.sys.Clock } fails { ChannelError } {
+    let f = c.recv_within(timeout_ms)?
+    if f.kind != expect {
+        fail .Protocol { message: "expected ${expect} frame, got ${f.kind}" }
+    }
+    vessel.wire.from_json<T>(f.payload.view_of()) catch {
+        e => fail .Protocol { message: vessel.wire.WireError.message(e) },
+    }
+}
+
+pub fn Conn.recv_json<T: std.Json>(mut c: Conn, expect: vessel.wire.Kind) -> T needs { std.sys.Net } fails { ChannelError } {
+    let f = c.recv()?
+    if f.kind != expect {
+        fail .Protocol { message: "expected ${expect} frame, got ${f.kind}" }
+    }
+    vessel.wire.from_json<T>(f.payload.view_of()) catch {
+        e => fail .Protocol { message: vessel.wire.WireError.message(e) },
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}

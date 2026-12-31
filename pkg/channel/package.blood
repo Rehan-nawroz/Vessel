@@ -1,0 +1,7 @@
+Package {
+    name: "vessel-channel"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "vessel-wire" }
+    ]
+}
