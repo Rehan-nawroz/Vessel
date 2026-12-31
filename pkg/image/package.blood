@@ -1,0 +1,8 @@
+Package {
+    name: "vessel-image"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "vessel-core" }
+        Dep { name: "vessel-hypervisor" }
+    ]
+}
