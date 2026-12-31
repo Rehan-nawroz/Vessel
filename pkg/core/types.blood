@@ -3,7 +3,7 @@ namespace vessel.core
 /// Manifest schema version stored in every `box.json`.
 pub const SCHEMA: u32 = 1
 
-/// Guest base profile. `LinuxMin` is a headless Debian 12 minimal image with the
+/// Guest base profile. `LinuxMin` is a headless Ubuntu 24.04 minimal image with the
 /// Vessel agent; `WindowsMin` is reserved for Phase 7.
 @derive(std.Json, Copy, Eq, Show)
 pub enum Profile {
@@ -36,6 +36,20 @@ pub enum Runtime {
     Wine,
     Binary,
     Custom,
+}
+
+/// Tag order carried by `vessel.wire.InstallApp.runtime` (kept in sync with the
+/// agent's `runtime_name` mapping).
+pub fn Runtime.code(r: Runtime) -> u8 {
+    match r {
+        .Apt => 0,
+        .Apk => 1,
+        .Flatpak => 2,
+        .AppImage => 3,
+        .Wine => 4,
+        .Binary => 5,
+        .Custom => 6,
+    }
 }
 
 pub fn Runtime.label(r: Runtime) -> str {
