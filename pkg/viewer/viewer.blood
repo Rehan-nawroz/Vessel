@@ -1,0 +1,378 @@
+namespace vessel.viewer
+
+/// Configuration for one interactive viewing session.
+pub struct ViewerConfig {
+    pub title: str = "vessel"
+    pub debug_frames: bool = false
+    pub duration_secs: u64 = 0u64
+    pub win_w: f32 = 800.0
+    pub win_h: f32 = 600.0
+    pub screenshot: str = ""
+}
+
+/// How a viewing session ended.
+pub struct ViewerOutcome {
+    pub app_started: bool = false
+    pub app_exited: bool = false
+    pub exit_code: i32 = 0
+    pub frames: u64 = 0u64
+    pub timed_out: bool = false
+    pub window_closed: bool = false
+    pub open_failed: bool = false
+    pub channel_closed: bool = false
+    pub guest_error: str = ""
+}
+
+/// Messages the viewer window sends itself.
+@derive(Copy, Eq, Show)
+pub enum ViewerMsg {
+    Init
+    Move { x: f32, y: f32 }
+    Down { button: u8, x: f32, y: f32 }
+    Up { button: u8 }
+    Wheel { dy: f32 }
+    Key { sym: u32, down: bool, mods: u32 }
+    Text { len: u32, w0: u32, w1: u32, w2: u32, w3: u32 }
+}
+
+/// Viewer state owned by the window loop.
+pub struct ViewerState {
+    pub fb: FrameBuffer
+    pub rgba: std.bytes.Bytes
+    pub image_id: ui.ImageId
+    pub image_dirty: bool
+    pub vp: Viewport
+    pub title: str
+    pub pending: Vec<vessel.wire.InputEvent>
+    pub mods_down: u32
+    pub pointer_x: i32
+    pub pointer_y: i32
+    pub scroll_acc: f32
+    pub app_started: bool
+    pub frames: u64
+    pub debug_frames: bool
+    pub have_frame: bool
+}
+
+pub fn ViewerState.new(cfg: ViewerConfig) -> ViewerState {
+    ViewerState {
+        fb: FrameBuffer.new(0u32, 0u32),
+        rgba: std.bytes.Bytes.new(),
+        image_id: ui.ImageId.none(),
+        image_dirty: false,
+        vp: Viewport {},
+        title: cfg.title.clone(),
+        pending: Vec.new(),
+        mods_down: 0u32,
+        pointer_x: 0,
+        pointer_y: 0,
+        scroll_acc: 0.0,
+        app_started: false,
+        frames: 0u64,
+        debug_frames: cfg.debug_frames,
+        have_frame: false,
+    }
+}
+
+fn say_line(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch {
+        e => {
+            std.sys.Stdio.eprintln("vessel: cannot write output: $e")
+            return false
+        },
+    }
+    true
+}
+
+fn pack_text(text: str) -> ViewerMsg {
+    let len = if text.len > 16u64 { 16u64 } else { text.len }
+    let w0 = 0u32
+    let w1 = 0u32
+    let w2 = 0u32
+    let w3 = 0u32
+    let i = 0u64
+    while i < len {
+        let b = text.byte(i).to_u32()
+        let sh = ((i % 4u64) * 8u64).to_u32()
+        let word = i / 4u64
+        match word {
+            0u64 => { w0 = w0 | (b << sh) },
+            1u64 => { w1 = w1 | (b << sh) },
+            2u64 => { w2 = w2 | (b << sh) },
+            _ => { w3 = w3 | (b << sh) },
+        }
+        i += 1u64
+    }
+    ViewerMsg.Text { len: len.to_u32(), w0, w1, w2, w3 }
+}
+
+fn unpack_text(len: u32, w0: u32, w1: u32, w2: u32, w3: u32) -> str {
+    let lim = if len > 16u32 { 16u32 } else { len }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < lim.to_u64() {
+        let word = i / 4u64
+        let sh = ((i % 4u64) * 8u64).to_u32()
+        let w = match word {
+            0u64 => w0,
+            1u64 => w1,
+            2u64 => w2,
+            _ => w3,
+        }
+        std.bytes.Bytes.push_byte(mut out, ((w >> sh) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Translates a ui input event on the frame node into a viewer message.
+pub fn input_reply(move ev: ui.InputEvent) -> ui.Reply<ViewerMsg> {
+    let mods = ui.mods_to_bits(ev.mods).to_u32()
+    match ev.kind {
+        .Down { button, clicks } => {
+            let _ = clicks
+            ui.Reply.Send(ViewerMsg.Down { button: button_code(button), x: ev.x, y: ev.y })
+        },
+        .Move => ui.Reply.Send(ViewerMsg.Move { x: ev.x, y: ev.y }),
+        .Up { button } => ui.Reply.Send(ViewerMsg.Up { button: button_code(button) }),
+        .Wheel { dx, dy, precise } => {
+            let _ = dx
+            let _ = precise
+            ui.Reply.Send(ViewerMsg.Wheel { dy })
+        },
+        .Key { key, repeat } => {
+            let _ = repeat
+            let sym = key_sym(key)
+            if sym == 0u32 { ui.Reply.Pass } else { ui.Reply.Send(ViewerMsg.Key { sym, down: true, mods }) }
+        },
+        .KeyUp { key } => {
+            let sym = key_sym(key)
+            if sym == 0u32 { ui.Reply.Pass } else { ui.Reply.Send(ViewerMsg.Key { sym, down: false, mods }) }
+        },
+        .Text { text } => ui.Reply.Send(pack_text(text)),
+        _ => ui.Reply.Pass,
+    }
+}
+
+fn apply_msg(mut s: ViewerState, move msg: ViewerMsg, mut cmds: ui.Cmds<ViewerMsg>) {
+    match move msg {
+        .Init => cmds.focus(ui.key("root").child("frame")),
+        .Move { x, y } => {
+            let (gx, gy) = guest_point(s.vp, x, y)
+            s.pointer_x = gx
+            s.pointer_y = gy
+            s.pending.push(vessel.wire.InputEvent.PointerMove { x: gx, y: gy })
+        },
+        .Down { button, x, y } => {
+            let (gx, gy) = guest_point(s.vp, x, y)
+            if gx != s.pointer_x || gy != s.pointer_y {
+                s.pointer_x = gx
+                s.pointer_y = gy
+                s.pending.push(vessel.wire.InputEvent.PointerMove { x: gx, y: gy })
+            }
+            s.pending.push(vessel.wire.InputEvent.Button { button, down: true })
+        },
+        .Up { button } => s.pending.push(vessel.wire.InputEvent.Button { button, down: false }),
+        .Wheel { dy } => {
+            s.scroll_acc += dy
+            let steps = s.scroll_acc.to_i32()
+            if steps != 0 {
+                s.scroll_acc -= steps.to_f32()
+                let mag = if steps > 0 { steps } else { -steps }
+                let clamped = if mag > 10 { 10 } else { mag }
+                let delta = if steps > 0 { -clamped } else { clamped }
+                s.pending.push(vessel.wire.InputEvent.Scroll { dy: delta })
+            } else if dy != 0.0 {
+                let delta = if dy > 0.0 { -1 } else { 1 }
+                s.scroll_acc = 0.0
+                s.pending.push(vessel.wire.InputEvent.Scroll { dy: delta })
+            }
+        },
+        .Key { sym, down, mods } => {
+            if down {
+                let held = s.mods_down
+                let add = mods & ~held
+                if add != 0u32 {
+                    for m in mod_keysyms(add) {
+                        s.pending.push(vessel.wire.InputEvent.Key { keysym: m, down: true })
+                    }
+                    s.mods_down = held | mods
+                }
+                s.pending.push(vessel.wire.InputEvent.Key { keysym: sym, down: true })
+            } else {
+                s.pending.push(vessel.wire.InputEvent.Key { keysym: sym, down: false })
+                if s.mods_down != 0u32 {
+                    for m in mod_keysyms(s.mods_down) {
+                        s.pending.push(vessel.wire.InputEvent.Key { keysym: m, down: false })
+                    }
+                    s.mods_down = 0u32
+                }
+            }
+        },
+        .Text { len, w0, w1, w2, w3 } => {
+            let text = unpack_text(len, w0, w1, w2, w3)
+            for ev in text_events(text) {
+                s.pending.push(ev.clone())
+            }
+        },
+    }
+}
+
+pub fn on_viewer(mut s: ViewerState, move msg: ViewerMsg, move cmds: ui.Cmds<ViewerMsg>) -> ui.Cmds<ViewerMsg> {
+    apply_msg(mut s, move msg, mut cmds)
+    cmds
+}
+
+pub fn draw_viewer(s: ViewerState, mut v: ui.View<ViewerMsg>) {
+    v.row("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, justify: ui.Justify.Center, align: ui.Align.Center }, |mut v| {
+        if s.have_frame && !ui.ImageId.is_none(s.image_id) {
+            v.image("frame", ui.Size { w: s.vp.disp_w, h: s.vp.disp_h }, s.image_id)
+            v.on_input(input_reply)
+        } else {
+            v.text("waiting", "waiting for the application to draw...", ui.StyleId.none())
+        }
+    })
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000
+}
+
+/// Runs the interactive viewer over a live channel until the window closes, the app exits,
+/// the optional duration elapses, or the channel closes.
+pub fn run(mut conn: vessel.channel.Conn, cfg: ViewerConfig) -> ViewerOutcome needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let outcome = ViewerOutcome {}
+    let sh = ui.Window.open(cfg.win_w, cfg.win_h, cfg.title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        say_line("warning: cannot open a window (no display available)")
+        outcome.open_failed = true
+        return outcome
+    }
+    defer sh.close()
+    let w = ui.Scene.open<ViewerMsg>(1024u64, cfg.win_w, cfg.win_h)
+    let state = ViewerState.new(cfg)
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let deadline = if cfg.duration_secs > 0u64 { now_ms() + cfg.duration_secs.to_i64() * 1000i64 } else { 0i64 }
+    let running = true
+    while running {
+        let vpw = w.vp()
+        if state.have_frame {
+            let nv = fit_viewport(state.fb.width, state.fb.height, vpw.w, vpw.h)
+            if nv.scale != state.vp.scale || nv.guest_w != state.vp.guest_w || nv.guest_h != state.vp.guest_h {
+                state.vp = nv
+                ui.Scene.invalidate(mut w)
+            }
+        }
+        if state.fb.dirty && state.fb.width > 0u32 && state.fb.height > 0u32 {
+            let total = state.fb.width.to_u64() * state.fb.height.to_u64() * 4u64
+            if std.bytes.Bytes.len(state.rgba) != total {
+                state.rgba = std.bytes.Bytes.zeroed(total)
+            }
+            FrameBuffer.write_rgba(state.fb, mut state.rgba)
+            let id = ui.Window.replace_image(mut sh, state.image_id, std.bytes.Bytes.view_of(state.rgba), state.fb.width.to_u64(), state.fb.height.to_u64())
+            state.image_id = id
+            state.fb.dirty = false
+            let first = !state.have_frame
+            state.have_frame = true
+            if first {
+                if ui.ImageId.is_none(state.image_id) {
+                    state.have_frame = false
+                } else {
+                    state.vp = fit_viewport(state.fb.width, state.fb.height, vpw.w, vpw.h)
+                    ui.dispatch_with(mut w, mut state, ViewerMsg.Init, draw_viewer, on_viewer)
+                }
+            }
+            ui.Scene.invalidate(mut w)
+        }
+        let kind = w.step_host_with(state, mut sh, draw_viewer)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let active = w.wants_frame()
+            let _ = ui.Window.present(mut sh, mut w, kind, active)
+        }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 16u64)
+        let open = sh.poll_inputs_with(16u64, mut into, mut w, mut state, ui.OutlineText {}, draw_viewer, on_viewer)
+        if !open {
+            outcome.window_closed = true
+            running = false
+        }
+        if running && state.pending.len() > 0u64 {
+            let batch: Vec<vessel.wire.InputEvent> = std.mem.take(mut state.pending)
+            vessel.channel.Conn.send_json(mut conn, .Input, 1u32, vessel.wire.Input { session: 1u32, events: move batch }) catch {
+                e => {
+                    outcome.channel_closed = true
+                    say_line("warning: channel closed: ${vessel.channel.ChannelError.message(e)}")
+                    running = false
+                },
+            }
+        }
+        let drain = running
+        while drain {
+            let next: Result<vessel.wire.Frame, vessel.channel.ChannelError> = try vessel.channel.Conn.recv_within(mut conn, 0u64)
+            match next {
+                .Ok(frame) => {
+                    match frame.kind {
+                        .AppStarted => match vessel.wire.from_json<vessel.wire.AppStarted>(frame.payload.view_of()) {
+                            .Ok(m) => {
+                                outcome.app_started = true
+                                state.app_started = true
+                                say_line("app started: pid ${m.pid}, ${m.width}x${m.height}, '${m.title}'")
+                                let title = if m.title.len > 0u64 { "vessel - ${m.title}" } else { cfg.title }
+                                let _ = ui.Window.set_title(sh, title)
+                            },
+                            .Err(e) => say_line("warning: bad AppStarted: ${vessel.wire.WireError.message(e)}"),
+                        },
+                        .Frame => {
+                            state.frames += 1u64
+                            match vessel.wire.decode_frame_packet(frame.payload.view_of()) {
+                                .Ok(p) => {
+                                    if cfg.debug_frames {
+                                        say_line("frame #${state.frames}: ${p.width}x${p.height} tile (${p.x},${p.y}) ${p.w}x${p.h} enc ${p.encoding} ${p.pixels.len()} bytes")
+                                    }
+                                    let _ = FrameBuffer.apply(mut state.fb, p)
+                                },
+                                .Err(e) => say_line("frame #${state.frames}: malformed (${vessel.wire.WireError.message(e)})"),
+                            }
+                        },
+                        .AppExited => match vessel.wire.from_json<vessel.wire.AppExited>(frame.payload.view_of()) {
+                            .Ok(m) => {
+                                outcome.app_exited = true
+                                outcome.exit_code = m.code
+                                say_line("app exited with code ${m.code}")
+                                running = false
+                            },
+                            .Err(_) => {
+                                outcome.app_exited = true
+                                running = false
+                            },
+                        },
+                        .Error => match vessel.wire.from_json<vessel.wire.ErrorMsg>(frame.payload.view_of()) {
+                            .Ok(m) => {
+                                outcome.guest_error = m.message.clone()
+                                say_line("guest error: ${m.message}")
+                            },
+                            .Err(_) => (),
+                        },
+                        _ => (),
+                    }
+                },
+                .Err(.Timeout { .. }) => drain = false,
+                .Err(e) => {
+                    outcome.channel_closed = true
+                    say_line("warning: channel closed: ${vessel.channel.ChannelError.message(e)}")
+                    running = false
+                },
+            }
+        }
+        if running && cfg.duration_secs > 0u64 && now_ms() >= deadline {
+            outcome.timed_out = true
+            running = false
+        }
+    }
+    if cfg.screenshot.len > 0u64 {
+        let saved = ui.Window.screenshot(sh, cfg.screenshot)
+        if !saved { let _ = say_line("warning: could not save a screenshot to ${cfg.screenshot}") }
+    }
+    outcome.frames = state.frames
+    outcome.app_started = state.app_started
+    outcome
+}
