@@ -331,3 +331,37 @@ test "frame packets encode decode and validate bounds" {
     let zero = vessel.wire.FramePacket { width: 4, height: 2, x: 0, y: 0, w: 0, h: 2, pixels: Vec.new() }
     assert vessel.wire.encode_frame_packet(zero).is_err()
 }
+
+test "frame packets encode with lz4 when it is smaller and decode back to raw" {
+    let pixels = Vec.filled<u8>(64 * 64 * 4, 170)
+    let p = vessel.wire.FramePacket { width: 64, height: 64, x: 0, y: 0, w: 64, h: 64, pixels }
+    let compressed = vessel.wire.encode_frame_packet_lz4(p)?
+    assert compressed is .Some(_)
+    let bytes = compressed ?? Vec.new<u8>()
+    assert bytes[25] == 1
+    assert bytes.len() < 28 + 64 * 64 * 4
+    let back = vessel.wire.decode_frame_packet(bytes.view_of())?
+    assert back.encoding == 0
+    assert back.pixels.len() == 64 * 64 * 4
+    assert back.pixels[0] == 170
+    assert back.pixels[16383] == 170
+
+    let best = vessel.wire.encode_frame_packet_best(p)?
+    assert best.len() == bytes.len()
+
+    let corrupt = bytes.slice(0, bytes.len() - 2)
+    match vessel.wire.decode_frame_packet(corrupt.view_of()) {
+        .Err(.Malformed { .. }) => ()
+        _ => assert false
+    }
+}
+
+test "lz4 encoding is skipped when it does not shrink the packet" {
+    let pixels = Vec.filled<u8>(4, 0)
+    let p = vessel.wire.FramePacket { width: 2, height: 1, x: 0, y: 0, w: 1, h: 1, pixels }
+    let compressed = vessel.wire.encode_frame_packet_lz4(p)?
+    assert compressed is .None
+    let best = vessel.wire.encode_frame_packet_best(p)?
+    assert best[25] == 0
+    assert best.len() == 28 + 4
+}
