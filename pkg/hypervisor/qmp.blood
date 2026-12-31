@@ -166,6 +166,47 @@ pub fn QmpClient.quit(mut c: QmpClient) needs { std.sys.Net } fails { QmpError }
     let _ = c.execute("quit")?
 }
 
+fn json_escape_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 || ch == 92u8 {
+            std.bytes.Bytes.push_byte(mut out, 92u8)
+        }
+        std.bytes.Bytes.push_byte(mut out, ch)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Runs a QEMU human-monitor (HMP) command through QMP and returns its text output.
+/// Used for snapshot commands (`savevm`, `loadvm`, `info snapshots`).
+pub fn QmpClient.human_monitor(mut c: QmpClient, command_line: str) -> str needs { std.sys.Net } fails { QmpError } {
+    let id = c.next_id
+    c.next_id += 1
+    let escaped = json_escape_text(command_line)
+    c.send_raw("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"${escaped}\"},\"id\":${id}}")?
+    loop {
+        let line = c.read_line()?
+        match parse_qmp_line(line) {
+            .Success { raw } => {
+                let cursor = std.json.Cursor.new(raw)
+                let ret = cursor.get_field("return") catch { std.json.Bad { .. } => .None }
+                if ret is .Some(r) {
+                    let text: Option<str> = try { r.as_str()? }
+                    if text is .Some(t) { return t.clone() }
+                }
+                return ""
+            },
+            .Event { .. } => continue,
+            .Greeting => continue,
+            .Failure { class, desc } => fail .Remote { class, desc },
+            .Unknown => fail .BadReply { message: "unexpected QMP reply: $line" },
+        }
+    }
+}
+
 pub fn QmpClient.stop_vm(mut c: QmpClient) needs { std.sys.Net } fails { QmpError } {
     let _ = c.execute("stop")?
 }
