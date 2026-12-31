@@ -1,0 +1,108 @@
+namespace vessel.image.tests
+
+test "parse_sums finds the image checksum in a SHA256SUMS listing" {
+    let text = "1111111111111111111111111111111111111111111111111111111111111111 *first.img\n2222222222222222222222222222222222222222222222222222222222222222 *ubuntu-24.04-minimal-cloudimg-amd64.img\n3333333333333333333333333333333333333333333333333333333333333333  last.img\n"
+    match vessel.image.parse_sums(text, "ubuntu-24.04-minimal-cloudimg-amd64.img") {
+        .Some(h) => assert h == "2222222222222222222222222222222222222222222222222222222222222222",
+        .None => assert false,
+    }
+    assert vessel.image.parse_sums(text, "missing.img") is .None
+    assert vessel.image.parse_sums("", "anything") is .None
+}
+
+test "sha256_hex and base64_text match known vectors" {
+    assert vessel.image.sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert vessel.image.sha256_hex(std.bytes.of_str("").view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert vessel.image.base64_text(std.bytes.of_str("hello").view_of()) == "aGVsbG8="
+    assert vessel.image.base64_text(std.bytes.of_str("").view_of()) == ""
+}
+
+test "user_data_text builds cloud-init with packages, agent and unit" {
+    let packages = vessel.image.linux_min_packages()
+    assert packages.len() == 8
+    let yaml = vessel.image.user_data_text("QUJDRA==", packages)
+    assert yaml.starts_with("#cloud-config\n")
+    assert yaml.contains("package_update: true")
+    assert yaml.contains("  - xvfb")
+    assert yaml.contains("  - xterm")
+    assert yaml.contains("  - libxtst6")
+    assert yaml.contains("content: QUJDRA==")
+    assert yaml.contains("path: /usr/local/bin/vessel-agent")
+    assert yaml.contains("ExecStart=/usr/local/bin/vessel-agent")
+    assert yaml.contains("Environment=VESSEL_AGENT_PORT=/dev/virtio-ports/vessel.ctl")
+    assert yaml.contains("systemctl, enable, vessel-agent.service")
+    assert yaml.contains("systemctl, poweroff")
+    let meta = vessel.image.meta_data_text()
+    assert meta.contains("instance-id: vessel-provision")
+    assert meta.contains("local-hostname: vessel")
+}
+
+test "request_path extracts the path from an HTTP request line" {
+    assert vessel.image.request_path("GET /user-data HTTP/1.1") == "/user-data"
+    assert vessel.image.request_path("GET /meta-data HTTP/1.0") == "/meta-data"
+    assert vessel.image.request_path("POST /vendor-data HTTP/1.1") == "/vendor-data"
+    assert vessel.image.request_path("garbage") == ""
+}
+
+test "spec_for maps linux-min to the Ubuntu cloud image and leaves windows to the user" {
+    match vessel.image.spec_for(.LinuxMin) {
+        .Some(s) => {
+            assert s.image_name == "ubuntu-24.04-minimal-cloudimg-amd64.img"
+            assert s.image_url.contains("cloud-images.ubuntu.com")
+            assert s.sums_url.ends_with("SHA256SUMS")
+            assert s.cpus == 2
+            assert s.memory_mb == 2048
+        }
+        .None => assert false,
+    }
+    assert vessel.image.spec_for(.WindowsMin) is .None
+}
+
+test "parent_dir and package_list_json format paths and json" {
+    assert vessel.image.parent_dir("/work/dist/vessel") == "/work/dist"
+    assert vessel.image.parent_dir("C:\\work\\dist\\vessel.exe") == "C:\\work\\dist"
+    assert vessel.image.parent_dir("vessel") == "."
+    assert vessel.image.package_list_json(vessel.image.linux_min_packages()) == "\"xvfb\", \"xterm\", \"xauth\", \"libx11-6\", \"libxtst6\", \"libgl1-mesa-dri\", \"libglx-mesa0\", \"curl\""
+    let none = Vec.new<str>()
+    assert vessel.image.package_list_json(none) == ""
+}
+
+test "sha256_file hashes a file from disk" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vessel-image-hash")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = std.r#test.TempDir.join(td, "data.bin")?
+        std.sys.write_text(path, "abc")?
+        assert vessel.image.sha256_file(path)? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}
+
+test "ensure_overlay creates a qcow2 overlay on a cached base and skips when present" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("vessel-image-overlay")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let home = std.r#test.TempDir.path(td)
+        vessel.core.create(home, vessel.core.BoxSpec { name: "demo", profile: .LinuxMin, cpus: 1, memory_mb: 256, disk_gb: 1 })?
+        assert !vessel.image.base_ready(home, .LinuxMin)
+        let missing = try vessel.image.ensure_overlay(home, "demo", .LinuxMin)
+        assert missing.is_err()
+
+        let img_dir = vessel.core.image_dir(home, .LinuxMin)
+        std.sys.Fs.make_dir_all(img_dir)?
+        let base = vessel.core.base_image_path(home, .LinuxMin)
+        let cmd = std.sys.command("qemu-img")
+        std.sys.arg(mut cmd, "create")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, "qcow2")
+        std.sys.arg(mut cmd, base)
+        std.sys.arg(mut cmd, "1M")
+        let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        assert out is .Some(_)
+        assert vessel.image.base_ready(home, .LinuxMin)
+
+        assert vessel.image.ensure_overlay(home, "demo", .LinuxMin)?
+        let disk = vessel.core.disk_path(home, "demo")
+        assert std.sys.Fs.exists(disk)?
+        assert !vessel.image.ensure_overlay(home, "demo", .LinuxMin)?
+    }
+}
