@@ -91,6 +91,20 @@ pub struct LaunchPlan {
     pub qmp_port: u16
     pub pid_path: str
     pub console_log: str = ""
+    pub hostfwd: str = ""
+    pub share: str = ""
+    pub gpu: bool = false
+    pub audio: bool = false
+}
+
+/// Optional opt-in features for a box. All off by default: no host port forwarding,
+/// no shared folder, no GPU device, no audio device.
+@derive(Eq, Show)
+pub struct RunOptions {
+    pub hostfwd: str = ""
+    pub share: str = ""
+    pub gpu: bool = false
+    pub audio: bool = false
 }
 
 /// Builds the headless QEMU arguments (without the program name).
@@ -136,9 +150,27 @@ pub fn qemu_argv(plan: LaunchPlan) -> Vec<str> {
         }
     }
     args.push("-netdev")
-    args.push("user,id=net0")
+    if plan.hostfwd.len > 0 {
+        args.push("user,id=net0,hostfwd=${plan.hostfwd}")
+    } else {
+        args.push("user,id=net0")
+    }
     args.push("-device")
     args.push("virtio-net-pci,netdev=net0")
+    if plan.share.len > 0 {
+        args.push("-virtfs")
+        args.push("local,path=${plan.share},mount_tag=vessel,security_model=none,readonly=on,id=vessel")
+    }
+    if plan.gpu {
+        args.push("-device")
+        args.push("virtio-gpu-pci")
+    }
+    if plan.audio {
+        args.push("-device")
+        args.push("intel-hda")
+        args.push("-device")
+        args.push("hda-duplex")
+    }
     args.push("-device")
     args.push("virtio-serial-pci,id=vser0")
     args.push("-chardev")
@@ -165,4 +197,59 @@ pub fn qemu_command_line(plan: LaunchPlan) -> str {
         out.push(a)
     }
     out
+}
+
+/// Everything needed to boot a provisioning VM: a disk, user-mode networking, and
+/// a SMBIOS serial that points cloud-init at the host's NoCloud seed server.
+pub struct ProvisionPlan {
+    pub name: str
+    pub qemu: str
+    pub accel: Accel
+    pub cpus: u32
+    pub memory_mb: u32
+    pub disk: str
+    pub smbios: str
+    pub console_log: str = ""
+}
+
+/// Builds the QEMU arguments for a one-shot provisioning boot (headless, disk only,
+/// user-mode NAT, serial console to a log file, exit on guest poweroff).
+pub fn provision_argv(plan: ProvisionPlan) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("-name")
+    args.push("vessel-${plan.name}")
+    args.push("-machine")
+    args.push("q35,accel=${Accel.id(plan.accel)}")
+    args.push("-cpu")
+    if plan.accel == .Tcg {
+        args.push("max")
+    } else {
+        args.push("host")
+    }
+    args.push("-smp")
+    args.push("${plan.cpus}")
+    args.push("-m")
+    args.push("${plan.memory_mb}")
+    args.push("-nodefaults")
+    args.push("-display")
+    args.push("none")
+    args.push("-vga")
+    args.push("none")
+    args.push("-no-user-config")
+    args.push("-drive")
+    args.push("if=virtio,format=qcow2,file=${plan.disk}")
+    args.push("-netdev")
+    args.push("user,id=net0")
+    args.push("-device")
+    args.push("virtio-net-pci,netdev=net0")
+    if plan.smbios.len() > 0 {
+        args.push("-smbios")
+        args.push("type=1,serial=${plan.smbios}")
+    }
+    args.push("-no-reboot")
+    if plan.console_log.len() > 0 {
+        args.push("-serial")
+        args.push("file:${plan.console_log}")
+    }
+    args
 }
