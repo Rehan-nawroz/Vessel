@@ -224,7 +224,7 @@ test "resolve_recipe covers every source" {
 
 test "cli flow init add info list remove destroy" {
     let env = std.sys.EnvMap.from([("VESSEL_HOME", "/vh")])?
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemProcess, std.sys.Net.Live } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemProcess, std.sys.Net.Live, ui.WindowHost } {
         let home = "/vh"
         assert vessel.dispatch(vessel.parse(["init", "demo", "--cpus", "4", "--memory", "2048", "--disk", "12"]), home) == 0
         let created = std.sys.Stdio.Capture.stdout_text()?
@@ -279,8 +279,8 @@ test "cli flow init add info list remove destroy" {
 }
 
 test "cli reports duplicate software and unknown recipes" {
-    let env = std.sys.EnvMap.from([("VESSEL_HOME", "/vh")])?
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemProcess, std.sys.Net.Live } {
+    let env = std.sys.EnvMap.from([("VESSEL_HOME", "/vh"), ("VESSEL_CURL", "vessel-no-such-curl")])?
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Env.Fixed(move env), std.sys.SystemProcess, std.sys.Net.Live, ui.WindowHost } {
         let home = "/vh"
         assert vessel.dispatch(vessel.parse(["init", "demo"]), home) == 0
         assert vessel.dispatch(vessel.parse(["add", "demo", "xterm"]), home) == 0
@@ -292,6 +292,83 @@ test "cli reports duplicate software and unknown recipes" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("not found")
         std.sys.Stdio.Capture.clear_stderr()
         assert vessel.dispatch(vessel.parse(["run", "demo", "xterm", "--no-ui"]), home) == 1
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("hypervisor")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("curl not found")
     }
+}
+
+test "parse image provision and the run debug flags" {
+    match vessel.parse(["image", "--profile", "linux-min", "--accel", "tcg", "--force"]) {
+        .Ok(.Image { profile, accel, force }) => {
+            assert profile == .Some("linux-min")
+            assert accel == .Some("tcg")
+            assert force
+        }
+        _ => assert false,
+    }
+    match vessel.parse(["image"]) {
+        .Ok(.Image { profile, accel, force }) => {
+            assert profile == .None
+            assert accel == .None
+            assert !force
+        }
+        _ => assert false,
+    }
+    assert vessel.parse(["image", "--profile", "plan9"]).is_err()
+    assert vessel.parse(["image", "--accel", "warp"]).is_err()
+    assert vessel.parse(["image", "extra"]).is_err()
+    match vessel.parse(["provision", "demo"]) {
+        .Ok(.Provision { box }) => assert box == "demo",
+        _ => assert false,
+    }
+    assert vessel.parse(["provision"]).is_err()
+    match vessel.parse(["run", "demo", "xterm", "--no-ui", "--debug-frames", "--seconds", "12"]) {
+        .Ok(.Run { box, software, no_ui, debug_frames, duration_secs, .. }) => {
+            assert box == "demo"
+            assert software == "xterm"
+            assert no_ui
+            assert debug_frames
+            assert duration_secs == 12
+        }
+        _ => assert false,
+    }
+    match vessel.parse(["run", "demo", "xterm"]) {
+        .Ok(.Run { debug_frames, duration_secs, .. }) => {
+            assert !debug_frames
+            assert duration_secs == 0
+        }
+        _ => assert false,
+    }
+    assert vessel.parse(["run", "demo", "xterm", "--seconds", "0"]).is_err()
+    assert vessel.parse(["run", "demo", "xterm", "--seconds", "many"]).is_err()
+    match vessel.parse(["run", "demo", "xterm", "--hostfwd", "tcp:127.0.0.1:2222-:22", "--share", "/tmp/share", "--gpu", "--audio"]) {
+        .Ok(.Run { hostfwd, share, gpu, audio, .. }) => {
+            assert hostfwd == .Some("tcp:127.0.0.1:2222-:22")
+            assert share == .Some("/tmp/share")
+            assert gpu
+            assert audio
+        }
+        _ => assert false,
+    }
+    assert vessel.parse(["run", "demo", "xterm", "--hostfwd", "2222:22"]).is_err()
+    match vessel.parse(["snapshot", "demo", "clean"]) {
+        .Ok(.Snapshot { box, name }) => {
+            assert box == "demo"
+            assert name == "clean"
+        }
+        _ => assert false,
+    }
+    assert vessel.parse(["snapshot", "demo"]).is_err()
+    assert vessel.parse(["snapshot", "demo", "Bad Name"]).is_err()
+    match vessel.parse(["restore", "demo", "clean"]) {
+        .Ok(.Restore { box, name }) => {
+            assert box == "demo"
+            assert name == "clean"
+        }
+        _ => assert false,
+    }
+    match vessel.parse(["snapshots", "demo"]) {
+        .Ok(.Snapshots { box }) => assert box == "demo",
+        _ => assert false,
+    }
+    assert vessel.parse(["snapshots"]).is_err()
 }
