@@ -100,34 +100,37 @@ pub struct CliResult {
     pub code: u8
 }
 
-pub fn vessel_bin() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("VESSEL_BIN") is .Some(v) { return v.clone() }
-    let args = std.os.args()
-    if args.len() > 0u64 {
-        let exe = args[0]
-        if exe.contains("/") || exe.contains("\\") {
-            let flavor = std.path.host_flavor()
-            let parent: Option<str> = try std.path.parent_in(flavor, exe)
-            if parent is .Some(dir) {
-                let with_suffix = std.path.join_in(flavor, dir, "vessel${std.os.EXE_SUFFIX}")
-                let ok1 = std.sys.Fs.exists(with_suffix) catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if ok1 { return with_suffix.clone() }
-                let plain = std.path.join_in(flavor, dir, "vessel")
-                let ok2 = std.sys.Fs.exists(plain) catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if ok2 { return plain.clone() }
-            }
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == 47 || c == 92 {
+            return path[0..i].clone()
         }
     }
-    let local = "dist/vessel"
+    "."
+}
+
+/// Locates the `vessel` CLI: `$VESSEL_BIN`, else `vessel(.exe)` beside the running
+/// manager executable, else `dist/vessel(.exe)` in the working directory, else PATH.
+pub fn vessel_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("VESSEL_BIN") is .Some(v) { return v.clone() }
+    let suffix = if std.os.target() is .Windows { ".exe" } else { "" }
+    let exe: Option<str> = try std.sys.Process.self_path()
+    if exe is .Some(p) {
+        let candidate = vessel.core.join_path(parent_dir(p), "vessel$suffix")
+        let exists = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists { return candidate }
+    }
+    let local = "dist/vessel$suffix"
     let ok = std.sys.Fs.exists(local) catch {
         std.sys.IoError { .. } => false,
     }
     if ok { return local }
-    "vessel"
+    "vessel$suffix"
 }
 
 /// Runs `vessel <args>` and captures stdout/stderr regardless of the exit code.
