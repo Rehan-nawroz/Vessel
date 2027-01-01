@@ -1,0 +1,327 @@
+namespace vessel_ui
+
+const SIDEBAR_W: f32 = 300.0
+const GREEN_TEXT: u32 = 0x4ade80u32
+const RED_TEXT: u32 = 0xf87171u32
+const WHITE: u32 = 0xffffffffu32
+
+/// Draws the whole manager window.
+pub fn draw(s: Manager, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.zero() })
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }, |mut v| {
+        v.col("page", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            draw_topbar(mut v, s, t)
+            draw_toolbar(mut v, s, t)
+            v.row("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Start }, |mut v| {
+                draw_sidebar(mut v, s, t)
+                let sep_st = v.style(ui.Style { bg: .Some(t.border) })
+                v.rect("sep", ui.Box { style: sep_st, w: .Fixed { pt: 1.0 }, h: .Fill })
+                draw_details(mut v, s, t)
+            })
+            draw_statusbar(mut v, s, t)
+        })
+        draw_new_dialog(mut v, s, t)
+        draw_delete_dialog(mut v, s, t)
+    })
+}
+
+priv fn draw_topbar(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 9.0) })
+    v.row("topbar", ui.Box { style: st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        let logo_st = v.style(ui.Style { bg: .Some(t.accent), radius: 6.0, pad: ui.Insets.xy(7.0, 3.0) })
+        v.row("logo", ui.Box { style: logo_st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+            let lt = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_BOLD), color: .Some(ui.Color.from_rgb(WHITE, 1.0)) })
+            v.text("glyph", "V", lt)
+        })
+        let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+        v.text("app-title", APP_TITLE, title_st)
+        let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+        v.text("app-sub", "GUI-only virtual machines", sub_st)
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        let hint_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.subtle) })
+        v.text("app-hint", "${s.vms.len()} machines", hint_st)
+    })
+}
+
+priv fn draw_toolbar(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(14.0, 8.0) })
+    v.row("toolbar", ui.Box { style: st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        let has_sel = s.selected.len > 0u64
+        let running = false
+        let sel = selected_index(s)
+        if sel is .Some(ix) {
+            running = s.vms[ix].running
+        }
+        ui.kit.button(mut v, "tb-new", "New VM", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.OpenNew)
+        ui.kit.button(mut v, "tb-start", "Start", ui.kit.ButtonStyle { kind: .Secondary, disabled: !has_sel || running }, .Dark, Msg.StartSelected)
+        ui.kit.button(mut v, "tb-stop", "Stop", ui.kit.ButtonStyle { kind: .Secondary, disabled: !has_sel || !running }, .Dark, Msg.StopSelected)
+        ui.kit.button(mut v, "tb-delete", "Delete", ui.kit.ButtonStyle { kind: .Danger, disabled: !has_sel }, .Dark, Msg.AskDelete)
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        ui.kit.button(mut v, "tb-refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, Msg.Refresh)
+        ui.kit.button(mut v, "tb-quit", "Quit", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, Msg.Quit)
+    })
+    let line_st = v.style(ui.Style { bg: .Some(t.border) })
+    v.rect("toolbar-line", ui.Box { style: line_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+priv fn draw_sidebar(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.zero() })
+    v.col("sidebar", ui.Box { style: st, w: .Fixed { pt: SIDEBAR_W }, h: .Fill, gap: 0.0 }, |mut v| {
+        let head_st = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 12.0, right: 12.0, bottom: 8.0 } })
+        v.row("sb-head", ui.Box { style: head_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let cap_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) })
+            v.text("sb-title", "VIRTUAL MACHINES", cap_st)
+            v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+            ui.kit.badge(mut v, "sb-count", "${s.vms.len()}", .Neutral, .Dark)
+        })
+        if s.vms.len() == 0u64 {
+            ui.kit.empty_state(mut v, "sb-empty", "", "No virtual machines", "Create a new VM to get started.", "New VM", .Dark, .Some(Msg.OpenNew))
+        } else {
+            let list_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+            v.scroll("vm-list", ui.Box { style: list_st, w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                for i in 0..s.vms.len() {
+                    let ix = i
+                    let name = s.vms[ix].name.clone()
+                    let profile = s.vms[ix].profile.clone()
+                    let running = s.vms[ix].running
+                    let selected = s.vms[ix].name == s.selected
+                    let item_st = if selected {
+                        v.style(ui.Style {
+                            bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.18))
+                            radius: 8.0
+                            pad: ui.Insets.xy(10.0, 8.0)
+                            border_w: 1.0
+                            border: .Some(t.accent.with_alpha(0.55))
+                        })
+                    } else {
+                        v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+                            radius: 8.0
+                            pad: ui.Insets.xy(10.0, 8.0)
+                            border_w: 1.0
+                            border: .Some(ui.Color.clear())
+                        })
+                    }
+                    v.row_at("vm", ix, ui.Box { style: item_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                        v.on_click(Msg.Select { name: name.clone() })
+                        let box_bg = if running { t.accent.with_alpha(0.24) } else { ui.Color.over_srgb(t.surface, t.text, 0.08) }
+                        let box_st = v.style(ui.Style { bg: .Some(box_bg), radius: 6.0 })
+                        v.row("icon", ui.Box { style: box_st, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center }, |mut v| {
+                            let gl_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(if running { t.text } else { t.muted }) })
+                            v.text("glyph", vm_glyph(name), gl_st)
+                        })
+                        v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                            let name_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                            v.text("name", name, name_st)
+                            let state_text = if running { "Running" } else { "Powered Off" }
+                            let state_color = if running { ui.Color.from_rgb(GREEN_TEXT, 1.0) } else { t.muted }
+                            let state_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(state_color) })
+                            v.text("state", state_text, state_st)
+                        })
+                        ui.kit.badge(mut v, "profile", profile_short(profile), .Neutral, .Dark)
+                    })
+                }
+            })
+        }
+    })
+}
+
+priv fn detail_row(mut v: ui.View<Msg>, key: str, label: str, value: str, t: ui.Theme) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
+        let lab_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+        let val_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+        v.text_box("label", label, .Fixed { pt: 116.0 }, .Hug, lab_st)
+        v.text_box("value", value, .Fill, .Hug, val_st)
+    })
+}
+
+priv fn draw_details(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    v.col("details", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        let sel = selected_index(s)
+        if sel is .None {
+            ui.kit.empty_state(mut v, "no-sel", "", "No virtual machine selected", "Select a machine on the left, or create a new one with New VM.", "", .Dark, .None)
+        } else {
+            let ix = sel ?? 0u64
+            let name = s.vms[ix].name.clone()
+            let profile = s.vms[ix].profile.clone()
+            let cpus = s.vms[ix].cpus
+            let memory_mb = s.vms[ix].memory_mb
+            let disk_gb = s.vms[ix].disk_gb
+            let created_at = s.vms[ix].created_at
+            let running = s.vms[ix].running
+            let pid = s.vms[ix].pid
+            let base_cached = s.vms[ix].base_cached
+            let sw_count = s.vms[ix].software.len()
+            let snap_count = s.vms[ix].snapshots.len()
+            let scroll_st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+            v.scroll("detail-scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
+                v.row("vm-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                    let title_st = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                    v.text("vm-name", name, title_st)
+                    if running {
+                        ui.kit.badge(mut v, "vm-state", "Running", .Ok, .Dark)
+                    } else {
+                        ui.kit.badge(mut v, "vm-state", "Powered Off", .Neutral, .Dark)
+                    }
+                    v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+                    ui.kit.button(mut v, "detail-start", "Start", ui.kit.ButtonStyle { kind: .Primary, disabled: running }, .Dark, Msg.StartSelected)
+                    ui.kit.button(mut v, "detail-stop", "Stop", ui.kit.ButtonStyle { kind: .Secondary, disabled: !running }, .Dark, Msg.StopSelected)
+                    ui.kit.button(mut v, "detail-delete", "Delete", ui.kit.ButtonStyle { kind: .Danger }, .Dark, Msg.AskDelete)
+                })
+                let summary = "${profile_short(profile)}  ·  ${cpus} CPUs  ·  ${memory_mb} MB RAM  ·  ${disk_gb} GB disk  ·  ${sw_count} software"
+                let sub_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+                v.text("vm-summary", summary, sub_st)
+
+                ui.kit.card_titled(mut v, "card-general", "General", "", .Default, .Dark, |mut v| {
+                    detail_row(mut v, "g-name", "Name", name.clone(), t)
+                    detail_row(mut v, "g-profile", "Profile", profile_display(profile), t)
+                    detail_row(mut v, "g-created", "Created", format_created(created_at), t)
+                    let status_text = if running { "Running (pid ${pid})" } else { "Powered Off" }
+                    detail_row(mut v, "g-status", "Status", status_text, t)
+                })
+
+                ui.kit.card_titled(mut v, "card-system", "System", "", .Default, .Dark, |mut v| {
+                    detail_row(mut v, "s-memory", "Base memory", "${memory_mb} MB", t)
+                    detail_row(mut v, "s-cpus", "Processors", "${cpus}", t)
+                    detail_row(mut v, "s-disk", "Disk size", "${disk_gb} GB", t)
+                    detail_row(mut v, "s-accel", "Acceleration", "auto (hardware when available, TCG otherwise)", t)
+                })
+
+                let disk_rel = "boxes/${name}/disk.qcow2"
+                let base_rel = "images/${profile}/base.qcow2"
+                let cached_label = if base_cached { "cached" } else { "not provisioned yet (first run downloads it)" }
+                ui.kit.card_titled(mut v, "card-storage", "Storage", "", .Default, .Dark, |mut v| {
+                    detail_row(mut v, "st-disk", "Disk overlay", disk_rel, t)
+                    detail_row(mut v, "st-base", "Base image", base_rel, t)
+                    detail_row(mut v, "st-cached", "Base status", cached_label, t)
+                })
+
+                ui.kit.card_titled(mut v, "card-software", "Software", "Applications added to this machine", .Default, .Dark, |mut v| {
+                    if sw_count == 0u64 {
+                        let none_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+                        v.text("sw-none", "No software yet. Add a recipe (xterm, galculator, firefox, gimp, ...) or an apt package below.", none_st)
+                    } else {
+                        for j in 0..sw_count {
+                            let jx = j
+                            let sw_name = s.vms[ix].software[jx].name.clone()
+                            let sw_runtime = vessel.core.Runtime.label(s.vms[ix].software[jx].recipe.runtime)
+                            let sw_installed = s.vms[ix].software[jx].installed
+                            v.row_at("sw", jx, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                let nm_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+                                v.text("sw-name", sw_name, nm_st)
+                                ui.kit.badge(mut v, "sw-runtime", sw_runtime, .Neutral, .Dark)
+                                if sw_installed {
+                                    ui.kit.badge(mut v, "sw-state", "installed", .Ok, .Dark)
+                                } else {
+                                    ui.kit.badge(mut v, "sw-state", "pending", .Warn, .Dark)
+                                }
+                                v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+                                ui.kit.button(mut v, "sw-run", "Run", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.RunSoftware { name: sw_name.clone() })
+                                ui.kit.button(mut v, "sw-remove", "Remove", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.RemoveSoftware { name: sw_name.clone() })
+                            })
+                        }
+                    }
+                    v.row("sw-add-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+                        v.field("sw-input", "Recipe or apt package (e.g. xterm, galculator, firefox)", s.software_input, ui.FieldSpec { w: .Fill }, { move text => Msg.SoftwareInput { text } })
+                        ui.kit.button(mut v, "sw-add", "Add", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.AddSoftware)
+                    })
+                })
+
+                let snap_hint = if running {
+                    "Save and restore snapshots while the machine is running."
+                } else {
+                    "Start the machine to save or restore snapshots (qcow2 savevm/loadvm over QMP)."
+                }
+                ui.kit.card_titled(mut v, "card-snapshots", "Snapshots", snap_hint, .Default, .Dark, |mut v| {
+                    if snap_count == 0u64 {
+                        let none_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+                        v.text("snap-none", "No snapshots yet.", none_st)
+                    } else {
+                        for k in 0..snap_count {
+                            let kx = k
+                            let snap_name = s.vms[ix].snapshots[kx].clone()
+                            v.row_at("snap", kx, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                let nm_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+                                v.text("snap-name", snap_name, nm_st)
+                                v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+                                ui.kit.button(mut v, "snap-restore", "Restore", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.RestoreSnapshot { name: snap_name.clone() })
+                            })
+                        }
+                    }
+                    v.row("snap-save-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+                        v.field("snap-input", "Snapshot name (e.g. clean)", s.snapshot_input, ui.FieldSpec { w: .Fill }, { move text => Msg.SnapshotInput { text } })
+                        ui.kit.button(mut v, "snap-save", "Save snapshot", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.SaveSnapshot)
+                    })
+                })
+            })
+        }
+    })
+}
+
+priv fn draw_statusbar(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    let line_st = v.style(ui.Style { bg: .Some(t.border) })
+    v.rect("status-line", ui.Box { style: line_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(14.0, 6.0) })
+    v.row("statusbar", ui.Box { style: st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+        let status_text = if s.status.len > 0u64 { s.status.clone() } else { "Ready" }
+        let st_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+        v.text("status", status_text, st_st)
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        let home_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(t.subtle) })
+        v.text("home", "store: ${s.home}", home_st)
+    })
+}
+
+priv fn draw_new_dialog(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    ui.kit.dialog(mut v, "dlg-new", s.dialog is .NewVm, "New virtual machine", .Dark, Msg.CloseDialog, |mut v| {
+        let hint_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+        v.text("name-hint", "Name and operating system", hint_st)
+        v.field("new-name", "Name (e.g. work, browser)", s.new_name, ui.FieldSpec { w: .Fill }, { move text => Msg.NewName { text } })
+        v.text("os-label", "Operating system", hint_st)
+        ui.kit.segments(mut v, "new-profile", ["Ubuntu 24.04", "Windows (later)"], s.new_profile, 340.0, .Dark, |ix| Msg.NewProfile { ix })
+        let prof_hint = if s.new_profile == 1u64 {
+            "windows-min is reserved: it needs a user-supplied Windows image."
+        } else {
+            "linux-min: Ubuntu 24.04 minimal cloud image with the Vessel agent."
+        }
+        v.text("os-hint", prof_hint, hint_st)
+        v.row("specs", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
+            v.col("spec-cpus", ui.Box { w: .Fixed { pt: 96.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                v.text("spec-cpus-label", "CPUs", hint_st)
+                v.field("new-cpus", "CPUs", s.new_cpus, ui.FieldSpec { w: .Fill }, { move text => Msg.NewCpus { text } })
+            })
+            v.col("spec-memory", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                v.text("spec-memory-label", "Memory MB", hint_st)
+                v.field("new-memory", "Memory MB", s.new_memory, ui.FieldSpec { w: .Fill }, { move text => Msg.NewMemory { text } })
+            })
+            v.col("spec-disk", ui.Box { w: .Fixed { pt: 110.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                v.text("spec-disk-label", "Disk GB", hint_st)
+                v.field("new-disk", "Disk GB", s.new_disk, ui.FieldSpec { w: .Fill }, { move text => Msg.NewDisk { text } })
+            })
+        })
+        if s.form_error.len > 0u64 {
+            let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(RED_TEXT, 1.0)) })
+            v.text("form-error", s.form_error, err_st)
+        }
+        v.row("dlg-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "dlg-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.CloseDialog)
+            ui.kit.button(mut v, "dlg-create", "Create", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.CreateVm)
+        })
+    })
+}
+
+priv fn draw_delete_dialog(mut v: ui.View<Msg>, s: Manager, t: ui.Theme) {
+    ui.kit.dialog(mut v, "dlg-del", s.dialog is .ConfirmDelete, "Delete virtual machine", .Dark, Msg.CloseDialog, |mut v| {
+        let body_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(t.text) })
+        let msg = "Delete '${s.selected}' and its disk overlay? The shared base image is kept."
+        v.text("del-msg", msg, body_st)
+        let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+        v.text("del-sub", "Snapshots stored in the overlay are removed with it.", sub_st)
+        v.row("del-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "del-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, .Dark, Msg.CloseDialog)
+            ui.kit.button(mut v, "del-confirm", "Delete", ui.kit.ButtonStyle { kind: .Danger }, .Dark, Msg.ConfirmDelete)
+        })
+    })
+}
