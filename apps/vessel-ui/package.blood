@@ -4,6 +4,7 @@ Package {
     entry: "vessel_ui.main"
     deps: [
         Dep { name: "vessel-core" }
+        Dep { name: "vessel-hypervisor" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
