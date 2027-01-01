@@ -95,6 +95,7 @@ pub struct LaunchPlan {
     pub share: str = ""
     pub gpu: bool = false
     pub audio: bool = false
+    pub audio_driver: str = ""
 }
 
 /// Optional opt-in features for a box. All off by default: no host port forwarding,
@@ -166,10 +167,19 @@ pub fn qemu_argv(plan: LaunchPlan) -> Vec<str> {
         args.push("virtio-gpu-pci")
     }
     if plan.audio {
-        args.push("-device")
-        args.push("intel-hda")
-        args.push("-device")
-        args.push("hda-duplex")
+        if plan.audio_driver.len() > 0 {
+            args.push("-audiodev")
+            args.push("${plan.audio_driver},id=snd0")
+            args.push("-device")
+            args.push("intel-hda")
+            args.push("-device")
+            args.push("hda-duplex,audiodev=snd0")
+        } else {
+            args.push("-device")
+            args.push("intel-hda")
+            args.push("-device")
+            args.push("hda-duplex")
+        }
     }
     args.push("-device")
     args.push("virtio-serial-pci,id=vser0")
@@ -186,6 +196,91 @@ pub fn qemu_argv(plan: LaunchPlan) -> Vec<str> {
         args.push("file:${plan.console_log}")
     }
     args
+}
+
+/// Parses the driver names printed by `qemu-system-x86_64 -audiodev help`.
+pub fn parse_audio_drivers(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let name = lines[i].trim()
+        if name.len == 0 { continue }
+        if name.contains(" ") { continue }
+        if name.contains(":") { continue }
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn audio_driver_available(available: Vec<str>, name: str) -> bool {
+    for i in 0..available.len() {
+        if available[i] == name { return true }
+    }
+    false
+}
+
+/// What audio hardware or server the host actually has. A QEMU backend that is
+/// compiled in but has no device behind it (alsa without /dev/snd, pa without a
+/// pulse socket) would fail to start the VM, so it is skipped.
+@derive(Copy, Eq, Show)
+pub struct AudioHost {
+    pub has_snd: bool = false
+    pub has_dsp: bool = false
+    pub has_pulse: bool = false
+    pub has_pipewire: bool = false
+}
+
+/// Picks the QEMU audio backend for `--audio`. `available` comes from
+/// `parse_audio_drivers`; `host` supplies runtime probes so a compiled-in
+/// backend that has no device or server on this host is skipped. Falls back to
+/// the silent `none` backend, or `""` (QEMU's own default) when even that is
+/// missing.
+pub fn choose_audio_driver(available: Vec<str>, host: HostOs, audio_host: AudioHost) -> str {
+    let has_snd = audio_host.has_snd
+    let has_dsp = audio_host.has_dsp
+    let has_pulse = audio_host.has_pulse
+    let has_pipewire = audio_host.has_pipewire
+    let wanted = Vec.new<str>()
+    match host {
+        .Linux => {
+            wanted.push("pa")
+            wanted.push("pulseaudio")
+            wanted.push("pipewire")
+            wanted.push("alsa")
+            wanted.push("oss")
+            wanted.push("sdl")
+        },
+        .Windows => {
+            wanted.push("dsound")
+            wanted.push("wasapi")
+            wanted.push("sdl")
+        },
+        .MacOs => {
+            wanted.push("coreaudio")
+            wanted.push("sdl")
+        },
+        .Other => wanted.push("sdl"),
+    }
+    for i in 0..wanted.len() {
+        let name = wanted[i]
+        if !audio_driver_available(available, name) { continue }
+        let usable = if name == "pa" || name == "pulseaudio" {
+            has_pulse
+        } else if name == "pipewire" {
+            has_pipewire
+        } else if name == "alsa" {
+            has_snd
+        } else if name == "oss" {
+            has_dsp
+        } else if name == "sdl" {
+            has_snd || has_dsp || has_pulse || has_pipewire || host != .Linux
+        } else {
+            true
+        }
+        if usable { return name.clone() }
+    }
+    if audio_driver_available(available, "none") { return "none" }
+    ""
 }
 
 /// Full command line for logs and error messages.
