@@ -195,6 +195,11 @@ pub fn start_with(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_po
         fail .Hypervisor { message: "QEMU not found ('${info.qemu}'); install qemu-system-x86_64 or set VESSEL_QEMU" }
     }
     let preferred = resolve_accel(accel, info.host_os, info.kvm_available)
+    let audio_driver = if opts.audio {
+        resolve_audio_driver(info.qemu, info.host_os)
+    } else {
+        ""
+    }
     let attempts = Vec.new<Accel>()
     attempts.push(preferred)
     if preferred != .Tcg { attempts.push(.Tcg) }
@@ -216,6 +221,7 @@ pub fn start_with(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_po
             share: opts.share.clone()
             gpu: opts.gpu
             audio: opts.audio
+            audio_driver: audio_driver.clone()
         }
         let outcome = try launch(plan, paths, spec.name)
         match outcome {
@@ -227,6 +233,43 @@ pub fn start_with(home: str, spec: vessel.core.BoxSpec, accel: Accel, channel_po
         }
     }
     fail .Hypervisor { message: "could not start QEMU: $last_error" }
+}
+
+priv fn resolve_audio_driver(qemu: str, host: HostOs) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cmd = std.sys.command(qemu)
+    std.sys.arg(mut cmd, "-audiodev")
+    std.sys.arg(mut cmd, "help")
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let text = if out is .Some(o) {
+        "${o.stdout}${o.stderr}"
+    } else {
+        ""
+    }
+    let available = parse_audio_drivers(text)
+    let has_pulse = false
+    let has_pipewire = false
+    let has_snd = false
+    let has_dsp = false
+    if std.sys.Env.var("PULSE_SERVER") is .Some(_) {
+        has_pulse = true
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+        let pulse = "${dir}/pulse/native"
+        if std.sys.Fs.exists(pulse) catch { std.sys.IoError { .. } => false } {
+            has_pulse = true
+        }
+        let pipewire = "${dir}/pipewire-0"
+        if std.sys.Fs.exists(pipewire) catch { std.sys.IoError { .. } => false } {
+            has_pipewire = true
+        }
+    }
+    if std.sys.Fs.exists("/dev/snd") catch { std.sys.IoError { .. } => false } {
+        has_snd = true
+    }
+    if std.sys.Fs.exists("/dev/dsp") catch { std.sys.IoError { .. } => false } {
+        has_dsp = true
+    }
+    choose_audio_driver(available, host, AudioHost { has_snd: has_snd, has_dsp: has_dsp, has_pulse: has_pulse, has_pipewire: has_pipewire })
 }
 
 priv fn read_port(path: str) -> u16 needs { std.sys.Fs } {
