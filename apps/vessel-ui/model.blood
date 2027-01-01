@@ -102,6 +102,26 @@ pub struct CliResult {
 
 pub fn vessel_bin() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("VESSEL_BIN") is .Some(v) { return v.clone() }
+    let args = std.os.args()
+    if args.len() > 0u64 {
+        let exe = args[0]
+        if exe.contains("/") || exe.contains("\\") {
+            let flavor = std.path.host_flavor()
+            let parent: Option<str> = try std.path.parent_in(flavor, exe)
+            if parent is .Some(dir) {
+                let with_suffix = std.path.join_in(flavor, dir, "vessel${std.os.EXE_SUFFIX}")
+                let ok1 = std.sys.Fs.exists(with_suffix) catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok1 { return with_suffix.clone() }
+                let plain = std.path.join_in(flavor, dir, "vessel")
+                let ok2 = std.sys.Fs.exists(plain) catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok2 { return plain.clone() }
+            }
+        }
+    }
     let local = "dist/vessel"
     let ok = std.sys.Fs.exists(local) catch {
         std.sys.IoError { .. } => false,
