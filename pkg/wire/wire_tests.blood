@@ -339,6 +339,7 @@ test "frame packets encode with lz4 when it is smaller and decode back to raw" {
     assert compressed is .Some(_)
     let bytes = compressed ?? Vec.new<u8>()
     assert bytes[25] == 1
+    assert vessel.wire.frame_wire_encoding(bytes.view_of()) == 1
     assert bytes.len() < 28 + 64 * 64 * 4
     let back = vessel.wire.decode_frame_packet(bytes.view_of())?
     assert back.encoding == 0
@@ -348,6 +349,7 @@ test "frame packets encode with lz4 when it is smaller and decode back to raw" {
 
     let best = vessel.wire.encode_frame_packet_best(p)?
     assert best.len() == bytes.len()
+    assert vessel.wire.frame_wire_encoding(best.view_of()) == 1
 
     let corrupt = bytes.slice(0, bytes.len() - 2)
     match vessel.wire.decode_frame_packet(corrupt.view_of()) {
@@ -363,5 +365,7 @@ test "lz4 encoding is skipped when it does not shrink the packet" {
     assert compressed is .None
     let best = vessel.wire.encode_frame_packet_best(p)?
     assert best[25] == 0
+    assert vessel.wire.frame_wire_encoding(best.view_of()) == 0
     assert best.len() == 28 + 4
+    assert vessel.wire.frame_wire_encoding(best.slice(0, 10).view_of()) == 0
 }
