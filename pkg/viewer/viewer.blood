@@ -326,7 +326,9 @@ pub fn run(mut conn: vessel.channel.Conn, cfg: ViewerConfig) -> ViewerOutcome ne
                             match vessel.wire.decode_frame_packet(frame.payload.view_of()) {
                                 .Ok(p) => {
                                     if cfg.debug_frames {
-                                        say_line("frame #${state.frames}: ${p.width}x${p.height} tile (${p.x},${p.y}) ${p.w}x${p.h} enc ${p.encoding} ${p.pixels.len()} bytes")
+                                        let enc = vessel.wire.frame_wire_encoding(frame.payload.view_of())
+                                        let wire_bytes = frame.payload.len() - vessel.wire.FRAME_HEADER_LEN
+                                        say_line("frame #${state.frames}: ${p.width}x${p.height} tile (${p.x},${p.y}) ${p.w}x${p.h} enc ${enc} ${wire_bytes} bytes")
                                     }
                                     let _ = FrameBuffer.apply(mut state.fb, p)
                                 },
