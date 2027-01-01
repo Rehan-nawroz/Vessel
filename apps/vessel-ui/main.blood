@@ -1,146 +1,272 @@
 namespace vessel_ui
 
-@derive(Copy, Eq, Show)
-pub enum Msg {
-    Refresh
-    Run { row_ix: u64 }
-    Quit
-}
-
-pub struct Row {
-    pub box_name: str
-    pub software: str
-    pub installed: bool
-}
-
-pub struct Dashboard {
-    pub home: str = ""
-    pub rows: Vec<Row> = []
-    pub status: str = ""
-}
-
-/// Reads every box and its software from the store into flat dashboard rows.
-pub fn reload(mut s: Dashboard) needs { std.sys.Fs } {
-    let rows: Vec<Row> = Vec.new()
-    let status = s.status.clone()
-    let listed: Result<Vec<vessel.core.BoxSpec>, vessel.core.VesselError> = try vessel.core.list(s.home)
-    match listed {
-        .Ok(boxes) => {
-            for b in boxes {
-                if b.software.len() == 0u64 {
-                    rows.push(Row { box_name: b.name.clone(), software: "", installed: false })
-                } else {
-                    for sw in b.software {
-                        rows.push(Row { box_name: b.name.clone(), software: sw.name.clone(), installed: sw.installed })
-                    }
-                }
-            }
-            status = "ready"
-        },
-        .Err(e) => status = vessel.core.VesselError.message(e),
+/// Processes one UI message. Every action that changes the store goes through the
+/// `vessel` CLI so the manager and the command line share one code path.
+pub fn on(mut s: Manager, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    if !s.ticking {
+        s.ticking = true
+        cmds.after(std.time.millis(1500), Msg.Tick)
     }
-    s.rows = rows
-    s.status = status
-}
-
-pub fn draw(s: Dashboard, mut v: ui.View<Msg>) {
-    let root_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
-    v.col("root", ui.Box { gap: 8.0, style: root_st }, |mut v| {
-        v.row("head", ui.Box { gap: 8.0, align: ui.Align.Center }, |mut v| {
-            v.text("title", "Vessel", ui.StyleId.none())
-            v.button("refresh", "Refresh", Msg.Refresh)
-            v.button("quit", "Quit", Msg.Quit)
-        })
-        if s.rows.len() == 0u64 {
-            v.text("empty", "no boxes yet - create one with: vessel init <name>", ui.StyleId.none())
-        }
-        let i = 0u64
-        while i < s.rows.len() {
-            let row = s.rows[i]
-            let ix = i
-            v.row_at("row", ix, ui.Box { gap: 8.0, align: ui.Align.Center }, |mut v| {
-                let label = if row.software.len > 0u64 {
-                    "${row.box_name}: ${row.software}"
-                } else {
-                    "${row.box_name}: (no software)"
-                }
-                v.text("label", label, ui.StyleId.none())
-                if row.software.len > 0u64 {
-                    let state = if row.installed { "installed" } else { "pending" }
-                    v.text("state", state, ui.StyleId.none())
-                    v.button("run", "Run", Msg.Run { row_ix: ix })
-                }
-            })
-            i += 1u64
-        }
-        if s.status.len > 0u64 {
-            v.text("status", s.status, ui.StyleId.none())
-        }
-    })
-}
-
-fn vessel_bin() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("VESSEL_BIN") is .Some(v) { return v.clone() }
-    let local = "dist/vessel"
-    let ok = std.sys.Fs.exists(local) catch {
-        std.sys.IoError { .. } => false,
-    }
-    if ok { return local }
-    "vessel"
-}
-
-/// Starts `vessel run <box> <software>` in the background and returns its pid.
-pub fn launch(home: str, box_name: str, software: str) -> Result<u32, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let bin = vessel_bin()
-    let cmd = std.sys.command(bin)
-    std.sys.arg(mut cmd, "run")
-    std.sys.arg(mut cmd, box_name)
-    std.sys.arg(mut cmd, software)
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null
-        stdout: .Inherit
-        stderr: .Inherit
-        own_group: false
-        reset_sigpipe: false
-        detached: true
-    }
-    let child = std.sys.spawn_io(cmd, opts) catch {
-        e => return .Err("$e"),
-    }
-    let detached = child.detach()
-    match move detached {
-        .Ok(pid) => .Ok(pid),
-        .Err(e) => {
-            let std.sys.IoDetachError { child: failed, error } = move e
-            failed.abort()
-            .Err("cannot detach vessel: $error")
-        },
-    }
-}
-
-pub fn on(mut s: Dashboard, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     match move msg {
-        .Refresh => reload(mut s),
-        .Quit => cmds.quit(),
-        .Run { row_ix } => {
-            if row_ix < s.rows.len() {
-                let row = s.rows[row_ix]
-                if row.software.len > 0u64 {
-                    match launch(s.home, row.box_name, row.software) {
-                        .Ok(pid) => s.status = "launched pid ${pid}: vessel run ${row.box_name} ${row.software}",
-                        .Err(e) => s.status = "cannot launch vessel: $e",
-                    }
-                }
+        .Refresh => {
+            reload(mut s)
+            if s.vms.len() == 1u64 {
+                s.status = "1 virtual machine"
+            } else {
+                s.status = "${s.vms.len()} virtual machines"
             }
         },
+        .Tick => {
+            refresh_status(mut s)
+            if s.ticking {
+                cmds.after(std.time.millis(2000), Msg.Tick)
+            }
+        },
+        .Select { name } => {
+            s.selected = name.clone()
+            s.software_input = ""
+            s.snapshot_input = ""
+            refresh_snapshots(mut s)
+        },
+        .OpenNew => {
+            s.dialog = .NewVm
+            s.form_error = ""
+            s.new_name = ""
+            s.new_cpus = "2"
+            s.new_memory = "2048"
+            s.new_disk = "8"
+            s.new_profile = 0u64
+        },
+        .CloseDialog => {
+            s.dialog = .None
+            s.form_error = ""
+        },
+        .NewName { text } => {
+            s.new_name = text
+            s.form_error = ""
+        },
+        .NewCpus { text } => {
+            s.new_cpus = text
+            s.form_error = ""
+        },
+        .NewMemory { text } => {
+            s.new_memory = text
+            s.form_error = ""
+        },
+        .NewDisk { text } => {
+            s.new_disk = text
+            s.form_error = ""
+        },
+        .NewProfile { ix } => {
+            s.new_profile = ix
+            s.form_error = ""
+        },
+        .CreateVm => create_vm(mut s),
+        .AskDelete => {
+            if s.selected.len > 0u64 { s.dialog = .ConfirmDelete }
+        },
+        .ConfirmDelete => delete_vm(mut s),
+        .StartSelected => start_selected(mut s),
+        .StopSelected => stop_selected(mut s),
+        .RunSoftware { name } => run_software(mut s, name),
+        .SoftwareInput { text } => s.software_input = text,
+        .AddSoftware => add_software_action(mut s),
+        .RemoveSoftware { name } => remove_software_action(mut s, name),
+        .SnapshotInput { text } => s.snapshot_input = text,
+        .SaveSnapshot => save_snapshot_action(mut s),
+        .RestoreSnapshot { name } => restore_snapshot_action(mut s, name),
+        .Quit => cmds.quit(),
+    }
+}
+
+priv fn create_vm(mut s: Manager) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let validated = validate_new(NewVmDraft { name: s.new_name.clone(), cpus: s.new_cpus.clone(), memory: s.new_memory.clone(), disk: s.new_disk.clone(), profile_ix: s.new_profile })
+    match validated {
+        .Ok(form) => {
+            let res = create_box(form)
+            if res.ok {
+                s.dialog = .None
+                s.form_error = ""
+                s.selected = form.name.clone()
+                s.status = "created virtual machine '${form.name}'"
+                reload(mut s)
+                s.selected = form.name.clone()
+                refresh_snapshots(mut s)
+            } else {
+                s.form_error = cli_error(res)
+            }
+        },
+        .Err(message) => s.form_error = message,
+    }
+}
+
+priv fn delete_vm(mut s: Manager) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let name = s.selected.clone()
+    s.dialog = .None
+    if name.len == 0u64 { return }
+    let res = destroy_box(name)
+    if res.ok {
+        s.selected = ""
+        s.status = "deleted virtual machine '${name}'"
+        reload(mut s)
+    } else {
+        s.status = cli_error(res)
+    }
+}
+
+priv fn start_selected(mut s: Manager) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let sel = selected_index(s)
+    if sel is .None {
+        s.status = "Select a virtual machine first."
+        return
+    }
+    let ix = sel ?? 0u64
+    let name = s.vms[ix].name.clone()
+    if s.vms[ix].running {
+        s.status = "box '${name}' is already running"
+        return
+    }
+    let sw_count = s.vms[ix].software.len()
+    if sw_count == 0u64 {
+        s.status = "Add software to '${name}' first (e.g. xterm or galculator), then Start."
+        return
+    }
+    let sw = ""
+    let found = false
+    for j in 0..sw_count {
+        if !found && s.vms[ix].software[j].installed {
+            sw = s.vms[ix].software[j].name.clone()
+            found = true
+        }
+    }
+    if sw.len == 0u64 { sw = s.vms[ix].software[0].name.clone() }
+    launch_software(mut s, name, sw)
+}
+
+priv fn run_software(mut s: Manager, software: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let sel = selected_index(s)
+    if sel is .None {
+        s.status = "Select a virtual machine first."
+        return
+    }
+    let ix = sel ?? 0u64
+    let name = s.vms[ix].name.clone()
+    launch_software(mut s, name, software)
+}
+
+priv fn launch_software(mut s: Manager, name: str, software: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    match launch(s.home, name, software) {
+        .Ok(pid) => s.status = "launched pid ${pid}: vessel run ${name} ${software}",
+        .Err(e) => s.status = "cannot launch vessel: $e",
+    }
+    refresh_status(mut s)
+}
+
+priv fn stop_selected(mut s: Manager) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let sel = selected_index(s)
+    if sel is .None {
+        s.status = "Select a virtual machine first."
+        return
+    }
+    let ix = sel ?? 0u64
+    let name = s.vms[ix].name.clone()
+    if !s.vms[ix].running {
+        s.status = "box '${name}' is not running"
+        return
+    }
+    let res = stop_box(name)
+    if res.ok {
+        s.status = "stopped box '${name}'"
+    } else {
+        s.status = cli_error(res)
+    }
+    refresh_status(mut s)
+}
+
+priv fn add_software_action(mut s: Manager) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let wanted = s.software_input.trim()
+    if wanted.len == 0u64 {
+        s.status = "Type a recipe or apt package name first."
+        return
+    }
+    let sel = selected_index(s)
+    if sel is .None {
+        s.status = "Select a virtual machine first."
+        return
+    }
+    let ix = sel ?? 0u64
+    let box_name = s.vms[ix].name.clone()
+    let res = add_software(box_name, wanted)
+    if res.ok {
+        s.status = "added '${wanted}' to '${box_name}'"
+        s.software_input = ""
+        reload(mut s)
+        s.selected = box_name.clone()
+        refresh_snapshots(mut s)
+    } else {
+        s.status = cli_error(res)
+    }
+}
+
+priv fn remove_software_action(mut s: Manager, software: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let sel = selected_index(s)
+    if sel is .None { return }
+    let ix = sel ?? 0u64
+    let box_name = s.vms[ix].name.clone()
+    let res = remove_software(box_name, software)
+    if res.ok {
+        s.status = "removed '${software}' from '${box_name}'"
+        reload(mut s)
+        s.selected = box_name.clone()
+        refresh_snapshots(mut s)
+    } else {
+        s.status = cli_error(res)
+    }
+}
+
+priv fn save_snapshot_action(mut s: Manager) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let wanted = s.snapshot_input.trim()
+    if wanted.len == 0u64 {
+        s.status = "Type a snapshot name first."
+        return
+    }
+    let sel = selected_index(s)
+    if sel is .None {
+        s.status = "Select a virtual machine first."
+        return
+    }
+    let ix = sel ?? 0u64
+    let box_name = s.vms[ix].name.clone()
+    let res = save_snapshot(box_name, wanted)
+    if res.ok {
+        s.status = "snapshot '${wanted}' saved for box '${box_name}'"
+        s.snapshot_input = ""
+        refresh_snapshots(mut s)
+    } else {
+        s.status = cli_error(res)
+    }
+}
+
+priv fn restore_snapshot_action(mut s: Manager, snapshot: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Clock } {
+    let sel = selected_index(s)
+    if sel is .None { return }
+    let ix = sel ?? 0u64
+    let box_name = s.vms[ix].name.clone()
+    let res = restore_snapshot(box_name, snapshot)
+    if res.ok {
+        s.status = "snapshot '${snapshot}' restored for box '${box_name}'"
+        refresh_snapshots(mut s)
+    } else {
+        s.status = cli_error(res)
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let home = vessel.core.home_dir()
-        let st = Dashboard { home }
+        let st = Manager { home }
         reload(mut st)
-        ui.app.run("Vessel", 560.0, 420.0, move st, draw, on)
+        st.status = "Ready"
+        ui.app.run(APP_TITLE, APP_WIDTH, APP_HEIGHT, move st, draw, on)
     }
 }
