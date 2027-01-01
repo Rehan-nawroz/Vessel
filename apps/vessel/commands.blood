@@ -530,7 +530,11 @@ priv fn cmd_run(home: str, box_name: str, software: str, no_ui: bool, keep: bool
                         frames += 1
                         if debug_frames {
                             match vessel.wire.decode_frame_packet(frame.payload.view_of()) {
-                                .Ok(p) => say("frame #$frames: ${p.width}x${p.height} tile (${p.x},${p.y}) ${p.w}x${p.h} enc ${p.encoding} ${p.pixels.len()} bytes\n")?,
+                                .Ok(p) => {
+                                    let enc = vessel.wire.frame_wire_encoding(frame.payload.view_of())
+                                    let wire_bytes = frame.payload.len() - vessel.wire.FRAME_HEADER_LEN
+                                    say("frame #$frames: ${p.width}x${p.height} tile (${p.x},${p.y}) ${p.w}x${p.h} enc ${enc} ${wire_bytes} bytes\n")?
+                                },
                                 .Err(e) => say("frame #$frames: malformed (${vessel.wire.WireError.message(e)})\n")?,
                             }
                         }
