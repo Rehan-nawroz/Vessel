@@ -1,42 +1,152 @@
 namespace vessel_ui
 
-test "dashboard lists boxes and software rows" {
+test "manager loads boxes with software and keeps manifest fields" {
     provide { std.sys.MemFs } {
         let spec = vessel.core.BoxSpec {
-            name: "demo",
+            name: "demo"
+            cpus: 4
+            memory_mb: 4096
+            disk_gb: 16
             software: [
                 vessel.core.SoftwareSpec { name: "xterm", installed: true, recipe: vessel.core.Recipe { id: "xterm", title: "XTerm", runtime: .Apt, packages: ["xterm"], run: ["xterm"] } },
                 vessel.core.SoftwareSpec { name: "gimp", installed: false, recipe: vessel.core.Recipe { id: "gimp", title: "GIMP", runtime: .Apt, packages: ["gimp"], run: ["gimp"] } },
-            ],
+            ]
         }
         vessel.core.create("/vh", spec)?
-        let empty = vessel.core.BoxSpec { name: "bare" }
-        vessel.core.create("/vh", empty)?
-        let s = Dashboard { home: "/vh" }
-        reload(mut s)
-        assert s.rows.len() == 3u64
-        let seen_xterm = false
-        let seen_gimp = false
-        let seen_bare = false
-        for r in s.rows {
-            if r.box_name == "demo" && r.software == "xterm" {
-                assert r.installed
-                seen_xterm = true
-            }
-            if r.box_name == "demo" && r.software == "gimp" {
-                assert !r.installed
-                seen_gimp = true
-            }
-            if r.box_name == "bare" && r.software == "" {
-                seen_bare = true
-            }
+        let bare = vessel.core.BoxSpec { name: "bare" }
+        vessel.core.create("/vh", bare)?
+        let loaded: Result<Vec<Vm>, vessel.core.VesselError> = try load_vms("/vh")
+        let vms = match loaded {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<Vm>(),
         }
-        assert seen_xterm
-        assert seen_gimp
-        assert seen_bare
-        let w = ui.Scene.open<Msg>(64u64, 560.0, 420.0)
+        assert vms.len() == 2u64
+        assert vms[0].name == "bare"
+        assert vms[0].software.len() == 0u64
+        assert vms[1].name == "demo"
+        assert vms[1].profile == "linux-min"
+        assert vms[1].cpus == 4u32
+        assert vms[1].memory_mb == 4096u32
+        assert vms[1].disk_gb == 16u32
+        assert vms[1].software.len() == 2u64
+        assert vms[1].software[0].name == "xterm"
+        assert vms[1].software[0].installed
+        assert !vms[1].software[1].installed
+        assert !vms[1].running
+    }
+}
+
+test "new vm validation accepts a good form and rejects bad input" {
+    match validate_new(NewVmDraft { name: "work", cpus: "2", memory: "2048", disk: "8", profile_ix: 0u64 }) {
+        .Ok(form) => {
+            assert form.name == "work"
+            assert form.cpus == 2u32
+            assert form.memory_mb == 2048u32
+            assert form.disk_gb == 8u32
+            assert profile_id_for_ix(form.profile_ix) == "linux-min"
+        },
+        .Err(_) => assert false,
+    }
+    match validate_new(NewVmDraft { name: "win", cpus: "4", memory: "4096", disk: "32", profile_ix: 1u64 }) {
+        .Ok(form) => {
+            assert form.cpus == 4u32
+            assert profile_id_for_ix(form.profile_ix) == "windows-min"
+        },
+        .Err(_) => assert false,
+    }
+    match validate_new(NewVmDraft { name: "Bad Name", cpus: "2", memory: "2048", disk: "8", profile_ix: 0u64 }) {
+        .Err(msg) => assert msg.contains("Name must match"),
+        .Ok(_) => assert false,
+    }
+    match validate_new(NewVmDraft { name: "work", cpus: "0", memory: "2048", disk: "8", profile_ix: 0u64 }) {
+        .Err(msg) => assert msg.contains("CPUs"),
+        .Ok(_) => assert false,
+    }
+    match validate_new(NewVmDraft { name: "work", cpus: "x", memory: "2048", disk: "8", profile_ix: 0u64 }) {
+        .Err(msg) => assert msg.contains("CPUs"),
+        .Ok(_) => assert false,
+    }
+    match validate_new(NewVmDraft { name: "work", cpus: "2", memory: "64", disk: "8", profile_ix: 0u64 }) {
+        .Err(msg) => assert msg.contains("Base memory"),
+        .Ok(_) => assert false,
+    }
+    match validate_new(NewVmDraft { name: "work", cpus: "2", memory: "2048", disk: "0", profile_ix: 0u64 }) {
+        .Err(msg) => assert msg.contains("Disk size"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "snapshot listings parse qmp and qemu-img formats" {
+    let qmp = "List of snapshots present on all disks:\nID        TAG               VM SIZE                DATE     VM CLOCK     ICOUNT\n--        with-calc         971 MiB 2027-01-01 06:38:20 00:10:15.537\n"
+    let a = parse_snapshot_names(qmp)
+    assert a.len() == 1u64
+    assert a[0] == "with-calc"
+    let img = "Snapshot list:\nID        TAG               VM SIZE                DATE     VM CLOCK     ICOUNT\n1         clean             341 MiB 2026-12-31 19:25:06 00:01:59.115\n2         before_install    12 MiB 2026-12-31 19:26:00 00:00:01.000\n"
+    let b = parse_snapshot_names(img)
+    assert b.len() == 2u64
+    assert b[0] == "clean"
+    assert b[1] == "before_install"
+    assert parse_snapshot_names("").len() == 0u64
+    assert parse_snapshot_names("There is no snapshot available.").len() == 0u64
+}
+
+test "created dates glyphs and cli errors format for display" {
+    assert format_created(1798784879i64) == "2027-01-01"
+    assert format_created(0i64) == "unknown"
+    assert vm_glyph("demo") == "D"
+    assert vm_glyph("Calc") == "C"
+    assert vm_glyph("") == "V"
+    assert profile_display("linux-min") == "Ubuntu 24.04 minimal (linux-min)"
+    assert profile_short("windows-min") == "Windows"
+    assert recipe_in_catalog("xterm")
+    assert !recipe_in_catalog("definitely-not-a-recipe")
+    let err = cli_error(CliResult { ok: false, out: "", err: "vessel: usage: bad name\n", code: 1u8 })
+    assert err == "usage: bad name"
+    let out_err = cli_error(CliResult { ok: false, out: "first line\nsecond\n", err: "", code: 1u8 })
+    assert out_err == "first line"
+    let silent = cli_error(CliResult { ok: false, out: "", err: "", code: 7u8 })
+    assert silent.contains("7")
+    assert split_ws("  --   with-calc   971 MiB").len() == 4u64
+}
+
+test "manager window renders sidebar details and dialogs" {
+    provide { std.sys.MemFs } {
+        let spec = vessel.core.BoxSpec {
+            name: "demo"
+            cpus: 2
+            memory_mb: 2048
+            software: [
+                vessel.core.SoftwareSpec { name: "xterm", installed: true, recipe: vessel.core.Recipe { id: "xterm", title: "XTerm", runtime: .Apt, packages: ["xterm"], run: ["xterm"] } },
+            ]
+        }
+        vessel.core.create("/vh", spec)?
+        let loaded: Result<Vec<Vm>, vessel.core.VesselError> = try load_vms("/vh")
+        let vms = match loaded {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<Vm>(),
+        }
+        let s = Manager { home: "/vh", vms: vms, selected: "demo" }
+        let w = ui.Scene.open<Msg>(64u64, APP_WIDTH, APP_HEIGHT)
         let shell = ui.FakeShell {}
         let _ = w.step_outline_with(s, mut shell, ui.OutlineText {}, draw)
         assert w.node_count() > 0u64
+
+        let dlg = Manager { home: "/vh", vms: s.vms.clone(), selected: "demo", dialog: .NewVm, form_error: "Name must match [a-z0-9][a-z0-9_-]*." }
+        let w2 = ui.Scene.open<Msg>(64u64, APP_WIDTH, APP_HEIGHT)
+        let shell2 = ui.FakeShell {}
+        let _ = w2.step_outline_with(dlg, mut shell2, ui.OutlineText {}, draw)
+        assert w2.node_count() > 0u64
+
+        let del = Manager { home: "/vh", vms: s.vms.clone(), selected: "demo", dialog: .ConfirmDelete }
+        let w3 = ui.Scene.open<Msg>(64u64, APP_WIDTH, APP_HEIGHT)
+        let shell3 = ui.FakeShell {}
+        let _ = w3.step_outline_with(del, mut shell3, ui.OutlineText {}, draw)
+        assert w3.node_count() > 0u64
+
+        let empty = Manager { home: "/vh" }
+        let w4 = ui.Scene.open<Msg>(64u64, APP_WIDTH, APP_HEIGHT)
+        let shell4 = ui.FakeShell {}
+        let _ = w4.step_outline_with(empty, mut shell4, ui.OutlineText {}, draw)
+        assert w4.node_count() > 0u64
     }
 }
