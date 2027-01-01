@@ -1,0 +1,480 @@
+namespace vessel_ui
+
+/// Window title and default size of the manager window.
+pub const APP_TITLE: str = "Vessel Manager"
+pub const APP_WIDTH: f32 = 1024.0
+pub const APP_HEIGHT: f32 = 680.0
+
+/// Which modal dialog is open.
+@derive(Eq, Show, Copy)
+pub enum Dialog {
+    None,
+    NewVm,
+    ConfirmDelete,
+}
+
+/// One virtual machine as shown in the manager: the stored manifest plus live state.
+pub struct Vm {
+    pub name: str
+    pub profile: str
+    pub cpus: u32
+    pub memory_mb: u32
+    pub disk_gb: u32
+    pub created_at: i64
+    pub software: Vec<vessel.core.SoftwareSpec>
+    pub running: bool
+    pub pid: u32
+    pub snapshots: Vec<str>
+    pub base_cached: bool
+}
+
+/// The manager's whole UI state.
+pub struct Manager {
+    pub home: str = ""
+    pub vms: Vec<Vm> = []
+    pub selected: str = ""
+    pub status: str = ""
+    pub dialog: Dialog = .None
+    pub new_name: str = ""
+    pub new_cpus: str = "2"
+    pub new_memory: str = "2048"
+    pub new_disk: str = "8"
+    pub new_profile: u64 = 0u64
+    pub form_error: str = ""
+    pub software_input: str = ""
+    pub snapshot_input: str = ""
+    pub ticking: bool = false
+}
+
+/// Every event the manager window can receive.
+@derive(Eq, Show)
+pub enum Msg {
+    Refresh,
+    Tick,
+    Select { name: str },
+    OpenNew,
+    CloseDialog,
+    NewName { text: str },
+    NewCpus { text: str },
+    NewMemory { text: str },
+    NewDisk { text: str },
+    NewProfile { ix: u64 },
+    CreateVm,
+    AskDelete,
+    ConfirmDelete,
+    StartSelected,
+    StopSelected,
+    RunSoftware { name: str },
+    SoftwareInput { text: str },
+    AddSoftware,
+    RemoveSoftware { name: str },
+    SnapshotInput { text: str },
+    SaveSnapshot,
+    RestoreSnapshot { name: str },
+    Quit,
+}
+
+/// Raw text values from the New VM dialog.
+pub struct NewVmDraft {
+    pub name: str
+    pub cpus: str
+    pub memory: str
+    pub disk: str
+    pub profile_ix: u64
+}
+
+/// Validated values from the New VM dialog.
+pub struct NewVmForm {
+    pub name: str
+    pub cpus: u32
+    pub memory_mb: u32
+    pub disk_gb: u32
+    pub profile_ix: u64
+}
+
+/// Result of one `vessel` CLI invocation made by the manager.
+pub struct CliResult {
+    pub ok: bool
+    pub out: str
+    pub err: str
+    pub code: u8
+}
+
+pub fn vessel_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("VESSEL_BIN") is .Some(v) { return v.clone() }
+    let local = "dist/vessel"
+    let ok = std.sys.Fs.exists(local) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { return local }
+    "vessel"
+}
+
+/// Runs `vessel <args>` and captures stdout/stderr regardless of the exit code.
+pub fn run_cli(args: Vec<str>) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cmd = std.sys.command(vessel_bin())
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let res: std.sys.BytesOutput = std.sys.run_bytes(cmd, 131072u64) catch {
+        e => return CliResult { ok: false, out: "", err: "cannot run vessel: $e", code: 255u8 },
+    }
+    let out = std.text.from_utf8_lossy(res.stdout.view_of())
+    let err = std.text.from_utf8_lossy(res.stderr.view_of())
+    let code: u8 = match res.status {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+    CliResult { ok: code == 0u8, out: out.clone(), err: err.clone(), code }
+}
+
+/// A short one-line explanation of a failed CLI run.
+pub fn cli_error(res: CliResult) -> str {
+    let raw = res.err.trim()
+    if raw.len == 0u64 {
+        let lines = res.out.lines()
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.len > 0u64 { return line.clone() }
+        }
+        return "vessel exited with code ${res.code}"
+    }
+    let stripped: Option<str> = try std.text.strip_prefix(raw, "vessel: ")
+    match stripped {
+        .Some(s) => s.clone(),
+        .None => raw.clone(),
+    }
+}
+
+pub fn profile_display(id: str) -> str {
+    match id {
+        "linux-min" => "Ubuntu 24.04 minimal (linux-min)",
+        "windows-min" => "Windows (windows-min)",
+        _ => id.clone(),
+    }
+}
+
+pub fn profile_short(id: str) -> str {
+    match id {
+        "linux-min" => "Ubuntu 24.04",
+        "windows-min" => "Windows",
+        _ => id.clone(),
+    }
+}
+
+pub fn profile_id_for_ix(ix: u64) -> str {
+    if ix == 1u64 { "windows-min" } else { "linux-min" }
+}
+
+/// First character of a machine name, uppercased, for the list icon tile.
+pub fn vm_glyph(name: str) -> str {
+    if name.len == 0u64 { return "V" }
+    let c = std.text.decode_char(name, 0u64)
+    let code = c.c
+    if code >= 97u32 && code <= 122u32 {
+        return std.text.from_scalar(code - 32u32)
+    }
+    std.text.from_scalar(code)
+}
+
+/// Formats a box's creation time (Unix seconds) as a UTC date.
+pub fn format_created(secs: i64) -> str {
+    if secs <= 0 {
+        return "unknown"
+    }
+    let days = secs / 86400i64
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return "${secs}"
+    }
+    std.time.format_date(std.time.civil_from_days(days))
+}
+
+/// Splits a line into whitespace-separated tokens.
+pub fn split_ws(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    let at: u64 = 0
+    while at < line.len {
+        let c = std.text.decode_char(line, at)
+        at += c.len
+        let is_ws = c.c == 32u32 || c.c == 9u32 || c.c == 13u32
+        if is_ws {
+            if cur.len > 0u64 {
+                out.push(cur.clone())
+                std.text.clear(mut cur)
+            }
+        } else {
+            cur.push_char(c.c)
+        }
+    }
+    if cur.len > 0u64 {
+        out.push(cur.clone())
+    }
+    out
+}
+
+/// Extracts snapshot names from `info snapshots` (QMP) or `qemu-img snapshot -l` output.
+pub fn parse_snapshot_names(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len == 0u64 { continue }
+        if line.starts_with("List of") || line.starts_with("Snapshot list") || line.starts_with("ID ") { continue }
+        let tokens = split_ws(line)
+        if tokens.len() < 2u64 { continue }
+        let id = tokens[0]
+        let numeric = id == "--"
+        if !numeric {
+            numeric = true
+            for j in 0..id.len {
+                let b = std.text.byte(id, j)
+                if b < 48u8 || b > 57u8 {
+                    numeric = false
+                    break
+                }
+            }
+        }
+        if !numeric { continue }
+        let tag = tokens[1].clone()
+        let seen = false
+        for k in 0..out.len() {
+            if out[k] == tag { seen = true }
+        }
+        if !seen { out.push(tag) }
+    }
+    out
+}
+
+/// Validates the New VM form. Returns a human error message on the left.
+pub fn validate_new(draft: NewVmDraft) -> Result<NewVmForm, str> {
+    let trimmed = draft.name.trim()
+    if trimmed.len == 0u64 { return .Err("Enter a name for the virtual machine.") }
+    if !vessel.core.valid_box_name(trimmed) {
+        return .Err("Name must match [a-z0-9][a-z0-9_-]* and be at most 32 characters.")
+    }
+    let cpus: Option<u64> = try std.num.parse_u64(draft.cpus.trim())
+    let cpus_n = match cpus {
+        .Some(v) => v,
+        .None => return .Err("CPUs must be a whole number between 1 and 64."),
+    }
+    if cpus_n < 1u64 || cpus_n > 64u64 { return .Err("CPUs must be a whole number between 1 and 64.") }
+    let memory: Option<u64> = try std.num.parse_u64(draft.memory.trim())
+    let memory_n = match memory {
+        .Some(v) => v,
+        .None => return .Err("Base memory must be a whole number of MB between 128 and 65536."),
+    }
+    if memory_n < 128u64 || memory_n > 65536u64 { return .Err("Base memory must be a whole number of MB between 128 and 65536.") }
+    let disk: Option<u64> = try std.num.parse_u64(draft.disk.trim())
+    let disk_n = match disk {
+        .Some(v) => v,
+        .None => return .Err("Disk size must be a whole number of GB between 1 and 512."),
+    }
+    if disk_n < 1u64 || disk_n > 512u64 { return .Err("Disk size must be a whole number of GB between 1 and 512.") }
+    .Ok(NewVmForm {
+        name: trimmed.clone()
+        cpus: cpus_n.to_u32()
+        memory_mb: memory_n.to_u32()
+        disk_gb: disk_n.to_u32()
+        profile_ix: draft.profile_ix
+    })
+}
+
+pub fn find_vm_index(s: Manager, name: str) -> Option<u64> {
+    for i in 0..s.vms.len() {
+        if s.vms[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn selected_index(s: Manager) -> Option<u64> {
+    if s.selected.len == 0u64 { return .None }
+    find_vm_index(s, s.selected)
+}
+
+/// Loads snapshots for the selected machine only (they need a QMP or qemu-img probe).
+pub fn refresh_snapshots(mut s: Manager) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let ix_opt = selected_index(s)
+    if ix_opt is .None { return }
+    let ix = ix_opt ?? 0u64
+    let name = s.vms[ix].name.clone()
+    let listed: Result<str, vessel.core.VesselError> = try vessel.hypervisor.list_snapshots(s.home, name)
+    match listed {
+        .Ok(text) => s.vms[ix].snapshots = parse_snapshot_names(text),
+        .Err(_) => s.vms[ix].snapshots = Vec.new(),
+    }
+}
+
+/// Reads every box from the store into view rows (no live probes; tests use this).
+pub fn load_vms(home: str) -> Vec<Vm> needs { std.sys.Fs } fails { vessel.core.VesselError } {
+    let boxes = vessel.core.list(home)?
+    let vms = Vec.new<Vm>()
+    for b in boxes {
+        let profile = vessel.core.Profile.id(b.profile)
+        vms.push(Vm {
+            name: b.name.clone()
+            profile: profile.clone()
+            cpus: b.cpus
+            memory_mb: b.memory_mb
+            disk_gb: b.disk_gb
+            created_at: b.created_at
+            software: b.software.clone()
+            running: false
+            pid: 0u32
+            snapshots: Vec.new()
+            base_cached: base_image_cached(home, profile)
+        })
+    }
+    vms
+}
+
+/// Re-reads every box from the store, its running state, and the selected box's snapshots.
+pub fn reload(mut s: Manager) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let listed: Result<Vec<Vm>, vessel.core.VesselError> = try load_vms(s.home)
+    match listed {
+        .Ok(vms) => {
+            s.vms = vms
+            refresh_status(mut s)
+            let keep = false
+            for i in 0..s.vms.len() {
+                if s.vms[i].name == s.selected { keep = true }
+            }
+            if !keep {
+                s.selected = if s.vms.len() > 0u64 { s.vms[0].name.clone() } else { "" }
+            }
+            refresh_snapshots(mut s)
+        },
+        .Err(e) => s.status = vessel.core.VesselError.message(e),
+    }
+}
+
+/// Updates just the running state/pid of every machine (cheap enough for the 2 s tick).
+pub fn refresh_status(mut s: Manager) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    for i in 0..s.vms.len() {
+        let name = s.vms[i].name.clone()
+        match vessel.hypervisor.status(s.home, name) {
+            .Running { pid: p, .. } => {
+                s.vms[i].running = true
+                s.vms[i].pid = p
+            },
+            _ => {
+                s.vms[i].running = false
+                s.vms[i].pid = 0u32
+            },
+        }
+    }
+}
+
+pub fn base_image_cached(home: str, profile: str) -> bool needs { std.sys.Fs } {
+    let parsed = vessel.core.Profile.parse(profile)
+    if parsed is .None { return false }
+    let p = parsed ?? .LinuxMin
+    let path = vessel.core.base_image_path(home, p)
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn recipe_in_catalog(name: str) -> bool {
+    match vessel.core.find(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Starts `vessel run <box> <software>` in the background and returns its pid.
+pub fn launch(home: str, box_name: str, software: str) -> Result<u32, str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let bin = vessel_bin()
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, box_name)
+    std.sys.arg(mut cmd, software)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: false
+        reset_sigpipe: false
+        detached: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Err("$e"),
+    }
+    let detached = child.detach()
+    match move detached {
+        .Ok(pid) => .Ok(pid),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: failed, error } = move e
+            failed.abort()
+            .Err("cannot detach vessel: $error")
+        },
+    }
+}
+
+pub fn create_box(form: NewVmForm) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("init")
+    args.push(form.name.clone())
+    args.push("--profile")
+    args.push(profile_id_for_ix(form.profile_ix))
+    args.push("--cpus")
+    args.push("${form.cpus}")
+    args.push("--memory")
+    args.push("${form.memory_mb}")
+    args.push("--disk")
+    args.push("${form.disk_gb}")
+    run_cli(args)
+}
+
+pub fn add_software(box_name: str, input: str) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let name = input.trim()
+    let args = Vec.new<str>()
+    args.push("add")
+    args.push(box_name.clone())
+    if recipe_in_catalog(name) {
+        args.push(name.clone())
+    } else {
+        args.push("--apt")
+        args.push(name.clone())
+    }
+    run_cli(args)
+}
+
+pub fn remove_software(box_name: str, software: str) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("remove")
+    args.push(box_name.clone())
+    args.push(software.clone())
+    run_cli(args)
+}
+
+pub fn destroy_box(box_name: str) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("destroy")
+    args.push(box_name.clone())
+    args.push("--yes")
+    run_cli(args)
+}
+
+pub fn stop_box(box_name: str) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("stop")
+    args.push(box_name.clone())
+    run_cli(args)
+}
+
+pub fn save_snapshot(box_name: str, snapshot: str) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("snapshot")
+    args.push(box_name.clone())
+    args.push(snapshot.clone())
+    run_cli(args)
+}
+
+pub fn restore_snapshot(box_name: str, snapshot: str) -> CliResult needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let args = Vec.new<str>()
+    args.push("restore")
+    args.push(box_name.clone())
+    args.push(snapshot.clone())
+    run_cli(args)
+}
