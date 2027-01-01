@@ -76,6 +76,13 @@ pub fn encode_frame_packet_lz4(p: FramePacket) -> Result<Option<Vec<u8>>, WireEr
     .Ok(.Some(frame_bytes(p, ENCODING_LZ4, compressed.view_of())))
 }
 
+/// Reads the wire encoding byte (0 raw, 1 LZ4) of an encoded frame packet without
+/// decoding its pixels; used by debug output and tests.
+pub fn frame_wire_encoding(bytes: [u8]) -> u8 {
+    if bytes.len() < FRAME_HEADER_LEN { return ENCODING_RAW }
+    bytes[25]
+}
+
 /// Encodes a raw pixel packet as LZ4 when that is smaller, else raw.
 pub fn encode_frame_packet_best(p: FramePacket) -> Result<Vec<u8>, WireError> {
     match encode_frame_packet_lz4(p) {
