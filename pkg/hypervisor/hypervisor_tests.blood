@@ -350,3 +350,59 @@ test "snapshot names and qemu-img snapshot listing args" {
     assert args[1] == "-l"
     assert args[2] == "/boxes/demo/disk.qcow2"
 }
+
+test "audio driver selection picks a usable backend and wires audiodev" {
+    let help = "Available audio drivers:\nnone\nalsa\noss\nwav\n"
+    let avail = vessel.hypervisor.parse_audio_drivers(help)
+    assert avail.len() == 4
+    assert avail[0] == "none"
+    assert avail[1] == "alsa"
+
+    assert vessel.hypervisor.choose_audio_driver(avail, .Linux, vessel.hypervisor.AudioHost {}) == "none"
+    assert vessel.hypervisor.choose_audio_driver(avail, .Linux, vessel.hypervisor.AudioHost { has_snd: true }) == "alsa"
+    assert vessel.hypervisor.choose_audio_driver(avail, .Linux, vessel.hypervisor.AudioHost { has_dsp: true }) == "oss"
+
+    let pulse_avail = Vec.new<str>()
+    pulse_avail.push("none")
+    pulse_avail.push("pa")
+    pulse_avail.push("alsa")
+    assert vessel.hypervisor.choose_audio_driver(pulse_avail, .Linux, vessel.hypervisor.AudioHost { has_snd: true, has_pulse: true }) == "pa"
+    assert vessel.hypervisor.choose_audio_driver(pulse_avail, .Linux, vessel.hypervisor.AudioHost { has_snd: true }) == "alsa"
+
+    let pipe_avail = Vec.new<str>()
+    pipe_avail.push("none")
+    pipe_avail.push("pipewire")
+    assert vessel.hypervisor.choose_audio_driver(pipe_avail, .Linux, vessel.hypervisor.AudioHost { has_pipewire: true }) == "pipewire"
+
+    let win_avail = Vec.new<str>()
+    win_avail.push("dsound")
+    win_avail.push("none")
+    assert vessel.hypervisor.choose_audio_driver(win_avail, .Windows, vessel.hypervisor.AudioHost {}) == "dsound"
+
+    let mac_avail = Vec.new<str>()
+    mac_avail.push("coreaudio")
+    mac_avail.push("none")
+    assert vessel.hypervisor.choose_audio_driver(mac_avail, .MacOs, vessel.hypervisor.AudioHost {}) == "coreaudio"
+
+    let empty = Vec.new<str>()
+    assert vessel.hypervisor.choose_audio_driver(empty, .Linux, vessel.hypervisor.AudioHost { has_snd: true, has_dsp: true, has_pulse: true, has_pipewire: true }) == ""
+
+    let plan = vessel.hypervisor.LaunchPlan {
+        box: "demo",
+        qemu: "qemu-system-x86_64",
+        accel: .Tcg,
+        cpus: 2,
+        memory_mb: 1024,
+        media: vessel.hypervisor.BootMedia { disk: "/boxes/demo/disk.qcow2" },
+        channel_port: 41000,
+        qmp_port: 41001,
+        pid_path: "/run/demo/qemu.pid",
+        audio: true,
+        audio_driver: "none",
+    }
+    let args = vessel.hypervisor.qemu_argv(plan)
+    let ix = index_of(args, "-audiodev")
+    assert ix >= 0
+    assert args[ix.to_u64() + 1] == "none,id=snd0"
+    assert args[index_of(args, "intel-hda").to_u64() + 2] == "hda-duplex,audiodev=snd0"
+}
